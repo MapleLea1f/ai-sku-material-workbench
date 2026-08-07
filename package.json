@@ -1,0 +1,60 @@
+{
+  "name": "ai-sku-material-workbench",
+  "version": "0.1.0",
+  "description": "Windows 本地 AI SKU 材质替换工作台试点版",
+  "main": "./out/main/index.js",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "tsc -p tsconfig.main.json && tsc --noEmit -p tsconfig.renderer.json && electron-vite build",
+    "test": "node --experimental-strip-types --test tests/core.test.ts tests/image-provider.test.ts",
+    "test:integration": "tsc -p tsconfig.integration.json && copy /Y tests\\integration-cjs-package.json .cache\\integration-test\\package.json > NUL && set ELECTRON_RUN_AS_NODE=1&& electron --test .cache\\integration-test\\tests\\import.integration.test.js",
+    "package:win": "pnpm run build && electron-builder --win nsis"
+  },
+  "dependencies": {
+    "adm-zip": "^0.5.16",
+    "@openai-oauth/core": "2.0.0",
+    "@openai-oauth/local": "2.0.0",
+    "better-sqlite3": "^12.8.0",
+    "openai-oauth": "2.0.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "sharp": "^0.34.0",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@electron-toolkit/utils": "^4.0.0",
+    "@types/adm-zip": "^0.5.7",
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^5.1.0",
+    "electron": "^40.0.0",
+    "electron-builder": "^26.0.0",
+    "electron-vite": "^5.0.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0",
+    "vite": "^7.0.0"
+  },
+  "build": {
+    "appId": "com.local.aiskuworkbench",
+    "productName": "AI SKU 材质替换工作台",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "out/**/*",
+      "package.json"
+    ],
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "${productName}-${version}-setup.${ext}"
+    }
+  }
+}

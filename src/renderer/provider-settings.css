@@ -1,0 +1,12 @@
+.provider-settings { align-items: flex-start; }
+.provider-settings > div { flex: 1; min-width: 0; }
+.provider-form { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; max-width: 600px; margin-top: 15px; }
+.provider-form label { display: grid; gap: 5px; color: #60758e; font-size: 11px; font-weight: 700; }
+.provider-form input, .provider-form select { min-width: 0; padding: 9px 10px; border: 1px solid #cfddea; border-radius: 7px; background: #fff; color: #26374f; font-size: 12px; outline: none; }
+.provider-form input:focus, .provider-form select:focus { border-color: #75b9ef; box-shadow: 0 0 0 3px #e9f5ff; }
+.provider-key, .provider-actions { grid-column: span 2; }
+.provider-chatgpt { grid-column: span 2; display: grid; gap: 8px; align-content: start; }
+.provider-actions { display: flex; gap: 8px; padding-top: 2px; }
+.provider-security-note { color: #66809a !important; font-size: 11px !important; }
+.provider-settings code { padding: 1px 4px; color: #396d99; background: #e9f4fc; border-radius: 3px; }
+.simulated-badge { color: #a06d27; background: #fff0d9; }

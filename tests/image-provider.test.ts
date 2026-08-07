@@ -1,0 +1,281 @@
+import assert from 'node:assert/strict'
+import { createServer, type Server } from 'node:http'
+import { promises as fs } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import sharp from 'sharp'
+import { ChatgptProxyManager } from '../src/main/chatgpt-proxy.ts'
+import { OpenAiImagesEditsProvider } from '../src/main/images-edits-provider.ts'
+import { DEFAULT_CHATGPT_IMAGE_MODEL, DEFAULT_CHATGPT_PROXY_PORT, ProviderConfigStore } from '../src/main/provider-config.ts'
+import type { ProviderStatus } from '../src/main/provider.ts'
+
+const encode = (value: string): string => `enc:${Buffer.from(value, 'utf8').toString('base64')}`
+const decode = (value: string): string | null => (value.startsWith('enc:') ? Buffer.from(value.slice(4), 'base64').toString('utf8') : null)
+
+async function tempFolder(): Promise<string> {
+  return fs.mkdtemp(path.join(os.tmpdir(), 'ai-sku-image-provider-test-'))
+}
+
+function storeIn(folder: string): ProviderConfigStore {
+  return new ProviderConfigStore({
+    configPath: () => path.join(folder, 'image-provider.json'),
+    authFilePath: () => path.join(folder, 'chatgpt-auth.json'),
+    encrypt: encode,
+    decrypt: decode
+  })
+}
+
+async function listen(server: Server): Promise<number> {
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  assert.ok(address && typeof address === 'object')
+  return address.port
+}
+
+async function close(server: Server): Promise<void> {
+  await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())))
+}
+
+async function waitForCompleted(provider: OpenAiImagesEditsProvider, externalId: string, timeoutMs = 8000): Promise<ProviderStatus> {
+  const deadline = Date.now() + timeoutMs
+  let status = await provider.getStatus(externalId)
+  while (status.state === 'queued' || status.state === 'processing') {
+    if (Date.now() > deadline) break
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    status = await provider.getStatus(externalId)
+  }
+  return status
+}
+
+test('ProviderConfigStore 默认模拟器，API Key 模式加密保存密钥且不回显明文', async () => {
+  const folder = await tempFolder()
+  const store = storeIn(folder)
+  try {
+    const initial = await store.getStatus()
+    assert.equal(initial.mode, 'simulated')
+    assert.equal(initial.configured, true)
+
+    await store.saveImageProviderSettings({ mode: 'apikey', baseUrl: 'https://example.com/v1/', model: 'gpt-image-1', apiKey: 'sk-secret' })
+    const status = await store.getStatus()
+    assert.equal(status.mode, 'apikey')
+    assert.equal(status.configured, true)
+    assert.equal(status.baseUrl, 'https://example.com/v1')
+    assert.equal(status.model, 'gpt-image-1')
+
+    const active = await store.getActiveImageProviderSettings()
+    assert.equal(active?.mode, 'apikey')
+    assert.equal(active?.apiKey, 'sk-secret')
+    const raw = await fs.readFile(path.join(folder, 'image-provider.json'), 'utf8')
+    assert.ok(!raw.includes('sk-secret'), '明文密钥不得写入配置')
+    assert.ok(raw.includes('enc:'), '密钥应以加密形式落盘')
+  } finally {
+    await fs.rm(folder, { recursive: true, force: true })
+  }
+})
+
+test('ProviderConfigStore ChatGPT 模式不保存密钥，使用默认模型与代理端口', async () => {
+  const folder = await tempFolder()
+  const store = storeIn(folder)
+  try {
+    await store.saveImageProviderSettings({ mode: 'chatgpt' })
+    const status = await store.getStatus()
+    assert.equal(status.mode, 'chatgpt')
+    assert.equal(status.configured, true)
+    assert.equal(status.model, DEFAULT_CHATGPT_IMAGE_MODEL)
+    assert.equal(status.proxyPort, DEFAULT_CHATGPT_PROXY_PORT)
+    assert.equal(status.baseUrl, `http://127.0.0.1:${DEFAULT_CHATGPT_PROXY_PORT}/v1`)
+
+    const active = await store.getActiveImageProviderSettings()
+    assert.equal(active?.mode, 'chatgpt')
+    assert.equal(active?.apiKey, null)
+    const raw = await fs.readFile(path.join(folder, 'image-provider.json'), 'utf8')
+    assert.ok(!raw.includes('enc:'), 'ChatGPT 模式不应写入任何密钥字段')
+  } finally {
+    await fs.rm(folder, { recursive: true, force: true })
+  }
+})
+
+test('ProviderConfigStore 拒绝 dall-e-3、无效 Base URL 与非法端口', async () => {
+  const folder = await tempFolder()
+  const store = storeIn(folder)
+  try {
+    await assert.rejects(() => store.saveImageProviderSettings({ mode: 'apikey', model: 'openai/dall-e-3', apiKey: 'sk-x' }), /dall-e-3/)
+    await assert.rejects(() => store.saveImageProviderSettings({ mode: 'apikey', baseUrl: 'ftp://bad', model: 'gpt-image-1', apiKey: 'sk-x' }), /Base URL/)
+    await assert.rejects(() => store.saveImageProviderSettings({ mode: 'apikey', model: 'gpt-image-1' }), /API Key/)
+    await assert.rejects(() => store.saveImageProviderSettings({ mode: 'chatgpt', chatgptProxyPort: 99999 }), /端口/)
+  } finally {
+    await fs.rm(folder, { recursive: true, force: true })
+  }
+})
+
+test('OpenAiImagesEditsProvider 以 multipart 调用 /images/edits 并携带 Authorization（API Key 模式）', async () => {
+  const folder = await tempFolder()
+  const png = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#336699' } }).png().toBuffer()
+  const baseline = path.join(folder, 'baseline.png')
+  const material = path.join(folder, 'material.png')
+  await Promise.all([fs.writeFile(baseline, png), fs.writeFile(material, png)])
+  const resultPng = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#884422' } }).png().toBuffer()
+  const received: Array<{ headers: Record<string, string | string[] | undefined>; url: string; body: Buffer }> = []
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+    req.on('end', () => {
+      received.push({ headers: req.headers, url: req.url ?? '', body: Buffer.concat(chunks) })
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ data: [{ b64_json: resultPng.toString('base64') }] }))
+    })
+  })
+  const port = await listen(server)
+  try {
+    const provider = new OpenAiImagesEditsProvider({
+      mode: 'apikey',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      model: 'gpt-image-1',
+      apiKey: 'sk-test',
+      chatgptProxyPort: 10531
+    })
+    const outputPath = path.join(folder, 'out.png')
+    const submitted = await provider.submit({
+      renderCorrelationId: 'unit-test',
+      sourceImagePath: baseline,
+      materialReferencePaths: [material],
+      prompt: '替换为参考图材质',
+      outputPath
+    })
+    const status = await waitForCompleted(provider, submitted.externalId)
+    assert.equal(status.state, 'completed')
+    assert.equal(received.length, 1)
+    assert.equal(received[0].url, '/v1/images/edits')
+    assert.equal(received[0].headers.authorization, 'Bearer sk-test')
+    assert.ok((received[0].headers['content-type'] ?? '').includes('multipart/form-data'))
+    const bodyText = received[0].body.toString('latin1')
+    assert.ok(bodyText.includes('name="model"'))
+    assert.ok(bodyText.includes('gpt-image-1'))
+    assert.ok(bodyText.includes('baseline.png'))
+    assert.ok(bodyText.includes('material.png'))
+    const out = await fs.readFile(outputPath)
+    assert.ok(out.equals(resultPng))
+  } finally {
+    await close(server)
+    await fs.rm(folder, { recursive: true, force: true })
+  }
+})
+
+test('OpenAiImagesEditsProvider ChatGPT 模式不发送 Authorization，并支持 URL 结果下载', async () => {
+  const folder = await tempFolder()
+  const png = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#336699' } }).png().toBuffer()
+  const baseline = path.join(folder, 'baseline.png')
+  await fs.writeFile(baseline, png)
+  const resultPng = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#884422' } }).png().toBuffer()
+  let capturedAuthorization: string | undefined
+  const server = createServer((req, res) => {
+    if (req.url === '/v1/images/edits') {
+      const chunks: Buffer[] = []
+      req.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+      req.on('end', () => {
+        capturedAuthorization = req.headers.authorization
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ data: [{ url: `http://127.0.0.1:${(server.address() as { port: number }).port}/result.png` }] }))
+      })
+      return
+    }
+    if (req.url === '/result.png') {
+      res.writeHead(200, { 'Content-Type': 'image/png' })
+      res.end(resultPng)
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  const port = await listen(server)
+  try {
+    const provider = new OpenAiImagesEditsProvider({
+      mode: 'chatgpt',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      model: 'gpt-image-2',
+      apiKey: null,
+      chatgptProxyPort: port
+    })
+    const outputPath = path.join(folder, 'out.png')
+    const submitted = await provider.submit({
+      renderCorrelationId: 'unit-test-chatgpt',
+      sourceImagePath: baseline,
+      materialReferencePaths: [],
+      prompt: '替换为参考图材质',
+      outputPath
+    })
+    const status = await waitForCompleted(provider, submitted.externalId)
+    assert.equal(status.state, 'completed')
+    assert.equal(capturedAuthorization, undefined)
+    const out = await fs.readFile(outputPath)
+    assert.ok(out.equals(resultPng))
+  } finally {
+    await close(server)
+    await fs.rm(folder, { recursive: true, force: true })
+  }
+})
+
+test('ChatgptProxyManager 复用已运行端口；无令牌时不启动代理', async () => {
+  const folder = await tempFolder()
+  const authPath = path.join(folder, 'auth.json')
+  const server = createServer((req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end('{"object":"list","data":[]}')
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  const port = await listen(server)
+  try {
+    const manager = new ChatgptProxyManager({ port, authFilePath: authPath, model: 'gpt-image-2' })
+    assert.equal(await manager.ensureRunning(), true, '端口已有代理时应直接复用')
+    const state = await manager.getState()
+    assert.equal(state.proxyRunning, true)
+    assert.equal(state.chatgptLoggedIn, false)
+  } finally {
+    await close(server)
+    await fs.rm(folder, { recursive: true, force: true })
+  }
+})
+
+test('ChatgptProxyManager 登录态识别与退出登录清理令牌', async () => {
+  const folder = await tempFolder()
+  const authPath = path.join(folder, 'auth.json')
+  try {
+    await fs.writeFile(authPath, JSON.stringify({ tokens: { access_token: 'abc', refresh_token: 'def', account_id: 'u1' } }))
+    const manager = new ChatgptProxyManager({ port: 1, authFilePath: authPath, model: 'gpt-image-2' })
+    assert.equal((await manager.getState()).chatgptLoggedIn, true)
+    await manager.logout()
+    await assert.rejects(() => fs.access(authPath))
+  } finally {
+    await fs.rm(folder, { recursive: true, force: true })
+  }
+})
+
+test('ChatgptProxyManager 未运行时可启动内置代理并暴露 /v1/models', async () => {
+  const folder = await tempFolder()
+  const authPath = path.join(folder, 'auth.json')
+  const probe = createServer()
+  await listen(probe)
+  const port = (probe.address() as { port: number }).port
+  await close(probe)
+  try {
+    await fs.writeFile(authPath, JSON.stringify({ tokens: { access_token: 'fake', refresh_token: 'fake', account_id: 'u1' } }))
+    const manager = new ChatgptProxyManager({ port, authFilePath: authPath, model: 'gpt-image-2' })
+    assert.equal(await manager.ensureRunning(), true)
+    const state = await manager.getState()
+    assert.equal(state.proxyRunning, true)
+    assert.equal(state.chatgptLoggedIn, true)
+    const response = await fetch(`http://127.0.0.1:${port}/v1/models`)
+    assert.equal(response.status, 200)
+    const payload = (await response.json()) as { data: Array<{ id: string }> }
+    assert.deepEqual(payload.data.map((item) => item.id), ['gpt-image-2'])
+    await manager.stop()
+    assert.equal((await manager.getState()).proxyRunning, false, 'stop 后代理应停止')
+  } finally {
+    await fs.rm(folder, { recursive: true, force: true })
+  }
+})

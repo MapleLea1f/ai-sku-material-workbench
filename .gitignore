@@ -1,0 +1,9 @@
+node_modules/
+.cache/
+out/
+release/
+dist/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.DS_Store
