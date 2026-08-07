@@ -318,6 +318,18 @@ export class WorkbenchService {
   async removeAssetFromGroup(groupId: string, assetId: string): Promise<void> {
     const db = this.requireDb()
     const group = db.getGroup(groupId)
+    if (group?.type === 'material') {
+      const assets = db.listGroupAssets(groupId)
+      const asset = assets.find((item) => item.id === assetId)
+      if (!asset) throw new Error('素材图片不存在')
+      if (assets.length === 1) db.removeGroup(groupId)
+      else db.removeAssetFromGroup(groupId, asset.versionId)
+      if (!db.isAssetVersionGrouped(asset.versionId) && !db.isAssetReferenced(asset.id)) {
+        await fs.rm(path.dirname(asset.storedPath), { recursive: true, force: true })
+        db.removeAsset(asset.id)
+      }
+      return
+    }
     if (!group || group.type !== 'baseline') throw new Error('基准图组不存在')
     if (db.isGroupReferenced(groupId)) throw new Error('该基准图组已用于任务，无法修改；请新建图组以保留历史追溯')
     const assets = db.listGroupAssets(groupId)
