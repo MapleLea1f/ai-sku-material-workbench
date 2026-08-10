@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import type { ImageGenerationProvider, MaterialReplacementRequest, ProviderStatus, ProviderSubmission } from './provider'
+// SCENE_MATERIAL_PROMPT is defined locally to avoid ESM resolution issues
+// with the test runner. Keep in sync with src/shared/domain.ts.
+const SCENE_MATERIAL_PROMPT = `当前任务是场景图换色，需要编辑的是场景图本身，不是单品设计稿。输入图片顺序：第 1 张是需要编辑的场景图，第 2 张是目标膜色参考图，第 3 张及以后是产品外观参考图（产品立面图、细节图等）。请先仔细对照产品外观参考图中产品的轮廓、结构、把手、比例和关键特征，在场景图中定位同一个目标产品；只替换该目标产品指定表面的颜色和纹理。场景中的其他产品、家具、墙面、地面、灯光、装饰、文字、标签和 Logo 必须保持不变，不得把整个场景或其他物品一起换色，也不得改变目标产品的位置、角度和比例。`
+import type { ImageGenerationProvider, MaterialReplacementRequest, ProviderStatus, ProviderSubmission, ProviderUsage } from './provider'
 import type { ActiveImageProviderSettings } from './provider-config'
 
 interface ImageEditJob {
@@ -11,13 +14,19 @@ interface ImageEditJob {
 
 interface ImagesEditResult {
   data?: Array<{ b64_json?: string; url?: string }>
+  output?: Array<{ type?: string; action?: string; result?: string }>
+  usage?: Record<string, unknown>
+  error?: { message?: string; code?: string; type?: string }
 }
 
+const MAX_ATTEMPTS = 3
+const REQUEST_TIMEOUT_MS = 150_000
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+
 /**
- * OpenAI-compatible Image API adapter for /v1/images/edits. It is used by both
- * the API Key mode (direct call to any OpenAI-compatible service) and the
- * ChatGPT mode (call to the local openai-oauth proxy). The first attached image
- * is the baseline; subsequent attachments are material references.
+ * OpenAI-compatible image editing adapter. Material replacement is restricted to
+ * the multipart edits endpoint with exactly two images: the first image is the
+ * baseline that must be preserved, the second image is the material reference.
  */
 export class OpenAiImagesEditsProvider implements ImageGenerationProvider {
   private readonly jobs = new Map<string, ImageEditJob>()
@@ -27,8 +36,12 @@ export class OpenAiImagesEditsProvider implements ImageGenerationProvider {
     this.settings = settings
   }
 
+  supportsImageEdit(): boolean {
+    return this.settings.endpointProtocol === 'edits' || this.settings.endpointProtocol === 'responses'
+  }
+
   async submit(request: MaterialReplacementRequest): Promise<ProviderSubmission> {
-    const externalId = `images-edits-${randomUUID()}`
+    const externalId = `images-${randomUUID()}`
     this.jobs.set(externalId, { status: { state: 'queued' }, request })
     void this.process(externalId)
     return { externalId }
@@ -36,7 +49,7 @@ export class OpenAiImagesEditsProvider implements ImageGenerationProvider {
 
   async getStatus(externalId: string): Promise<ProviderStatus> {
     const job = this.jobs.get(externalId)
-    return job?.status ?? { state: 'failed', error: '图像编辑服务任务状态已丢失，请从该渲染项创建重跑版本。' }
+    return job?.status ?? { state: 'failed', error: '图像服务任务状态已丢失，请从该渲染项创建重跑版本。' }
   }
 
   async cancel(externalId: string): Promise<void> {
@@ -49,77 +62,179 @@ export class OpenAiImagesEditsProvider implements ImageGenerationProvider {
     if (!job) return
     try {
       job.status = { state: 'processing' }
-      const image = await this.editImage(job.request)
+      const result = await this.requestImage(job.request)
       if (job.status.state === 'cancelled') return
       await fs.mkdir(path.dirname(job.request.outputPath), { recursive: true })
       const temporaryPath = `${job.request.outputPath}.part`
-      await fs.writeFile(temporaryPath, image)
+      await fs.writeFile(temporaryPath, result.image)
       await fs.rename(temporaryPath, job.request.outputPath)
-      job.status = { state: 'completed', outputPath: job.request.outputPath }
+      job.status = { state: 'completed', outputPath: job.request.outputPath, usage: result.usage }
     } catch (error) {
       if (job.status.state === 'cancelled') return
       job.status = { state: 'failed', error: readableError(error) }
     }
   }
 
-  private async editImage(request: MaterialReplacementRequest): Promise<Buffer> {
-    const form = new FormData()
-    form.set('model', this.settings.model)
-    form.set('prompt', `第一张输入图是基准标准图，后续输入图是目标膜色参考图。${request.prompt}`)
-    form.set('response_format', 'b64_json')
-    form.set('output_format', 'png')
-    form.set('quality', 'high')
-    form.set('size', 'auto')
-    for (const filePath of [request.sourceImagePath, ...request.materialReferencePaths]) {
-      const bytes = await fs.readFile(filePath)
-      form.append('image[]', new Blob([bytes], { type: mimeFor(filePath) }), path.basename(filePath))
-    }
-
-    const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 120_000)
-    try {
-      for (let attempt = 0; attempt < 3; attempt += 1) {
-        const headers: Record<string, string> = {}
-        if (this.settings.apiKey) headers.Authorization = `Bearer ${this.settings.apiKey}`
-        const response = await fetch(`${this.settings.baseUrl}/images/edits`, {
-          method: 'POST',
-          headers,
-          body: form,
-          signal: controller.signal
-        })
+  private async requestImage(request: MaterialReplacementRequest): Promise<{ image: Buffer; usage: ProviderUsage }> {
+    let lastError: Error | null = null
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+      const controller = new AbortController()
+      const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+      try {
+        const { headers, body } = await buildRequest(this.settings, request)
+        const response = await fetch(this.settings.endpointUrl, { method: 'POST', headers, body, signal: controller.signal })
         const payloadText = await response.text()
         if (!response.ok) {
-          if (isRetryableStatus(response.status) && attempt < 2) {
+          lastError = new Error(`图像服务返回 HTTP ${response.status}：${compactMessage(payloadText)}`)
+          if (isRetryableStatus(response.status) && attempt < MAX_ATTEMPTS - 1) {
             await delay(retryDelay(response, attempt))
             continue
           }
-          throw new Error(`图像编辑服务返回 HTTP ${response.status}：${compactMessage(payloadText)}`)
+          throw lastError
         }
         let payload: ImagesEditResult
         try {
           payload = JSON.parse(payloadText) as ImagesEditResult
         } catch {
-          throw new Error('图像编辑服务返回的不是可识别的 JSON 图像结果。')
+          throw new Error('图像服务返回的不是可识别的 JSON 图片结果。')
         }
+        const usage = parseUsage(payload.usage, this.settings.model, this.settings.pricePerImageUsd)
         const result = payload.data?.[0]
-        if (result?.b64_json) return decodeImage(result.b64_json)
-        if (result?.url) return downloadResult(result.url, controller.signal)
-        throw new Error('图像编辑服务未返回图片数据。请确认模型支持 /v1/images/edits。')
+        if (result?.b64_json) return { image: decodeImage(result.b64_json), usage }
+        if (result?.url) return { image: await downloadResult(result.url, controller.signal), usage }
+        const responseImage = payload.output?.find((item) => item.type === 'image_generation_call' && typeof item.result === 'string')
+        if (responseImage?.result) return { image: decodeImage(responseImage.result), usage }
+        lastError = new Error(extractUpstreamError(payload) ?? '图像服务未返回图片数据。请确认接口地址与模型支持图片生成/编辑。')
+        if (attempt < MAX_ATTEMPTS - 1) {
+          await delay(2_000 * (attempt + 1))
+          continue
+        }
+        throw lastError
+      } catch (error) {
+        if (error instanceof Error && error.name === 'AbortError') {
+          lastError = new Error('图像服务响应超时（2.5 分钟），该渲染项已标记为失败。')
+          if (attempt < MAX_ATTEMPTS - 1) {
+            await delay(1_000)
+            continue
+          }
+          throw lastError
+        }
+        throw error
+      } finally {
+        clearTimeout(timeout)
       }
-      throw new Error('图像编辑服务在重试后仍未返回图片。')
-    } finally {
-      clearTimeout(timeout)
+    }
+    throw lastError ?? new Error('图像服务在重试后仍未返回图片。')
+  }
+}
+
+async function buildRequest(settings: ActiveImageProviderSettings, request: MaterialReplacementRequest): Promise<{ headers: Record<string, string>; body: BodyInit }> {
+  const headers: Record<string, string> = {}
+  if (settings.apiKey) headers.Authorization = `Bearer ${settings.apiKey}`
+  if (settings.endpointProtocol !== 'edits' && settings.endpointProtocol !== 'responses') {
+    throw new Error('当前地址不是图像编辑接口。材质替换必须使用 /v1/images/edits 或 /v1/responses；/v1/images/generations 仅支持文生图。')
+  }
+  if (request.materialReferencePaths.length === 0) {
+    throw new Error('材质替换请求缺少膜色参考图。请确认渲染任务包含一张目标膜色参考图。')
+  }
+  if (request.materialReferencePaths.length > 1) {
+    throw new Error(`每次材质替换只允许一张膜色参考图，当前提交了 ${request.materialReferencePaths.length} 张。请为每个膜色组仅保留一张参考图。`)
+  }
+  const isScene = request.sourceImageRole === 'scene'
+  const roleInstruction = isScene ? SCENE_MATERIAL_PROMPT : '当前第一张输入图是需要编辑的标准产品图（立面图或细节图），只修改该产品指定表面的材质。'
+  const inputOrder = isScene
+    ? '输入图片顺序：第 1 张是需要编辑的场景图，第 2 张是目标膜色参考图，第 3 张及以后是产品外观参考图（用于在场景中定位同一个目标产品）。'
+    : '输入图片顺序：第 1 张是需要编辑的产品图，第 2 张是目标膜色参考图。'
+  const prompt = [
+    '这是图像编辑任务，不是文生图任务。',
+    roleInstruction,
+    inputOrder,
+    '第 2 张膜色参考图只是颜色和纹理的来源，不是新的构图主体。',
+    '只修改原始产品指定表面的颜色和纹理，保持原图的产品、轮廓、结构、视角、构图、背景、家具、文字、标签和 Logo 完全不变。',
+    '禁止把膜色参考图当作主体，禁止生成与原始产品无关的新产品或新场景。',
+    request.prompt
+  ].join('\n')
+  const imageEntries: Array<{ filePath: string; role: string }> = [
+    { filePath: request.sourceImagePath, role: isScene ? '0_scene' : '0_baseline' },
+    { filePath: request.materialReferencePaths[0], role: '1_material' },
+    ...(request.productReferencePaths ?? []).map((filePath, index) => ({ filePath, role: `${index + 2}_product` }))
+  ]
+  if (settings.endpointProtocol === 'responses') {
+    const content: Array<Record<string, unknown>> = []
+    for (const { filePath } of imageEntries) {
+      const bytes = await fs.readFile(filePath)
+      const mime = await detectImageMime(filePath)
+      content.push({ type: 'input_image', image_url: `data:${mime};base64,${bytes.toString('base64')}`, detail: 'high' })
+    }
+    content.push({ type: 'input_text', text: prompt })
+    return {
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: settings.model, input: [{ type: 'message', role: 'user', content }] })
     }
   }
+  if (settings.endpointProtocol !== 'edits') {
+    throw new Error('当前地址不是图像编辑接口。材质替换必须使用 /v1/images/edits 或 /v1/responses；/v1/images/generations 仅支持文生图。')
+  }
+  const form = new FormData()
+  form.set('model', settings.model)
+  form.set('prompt', prompt)
+  form.set('response_format', 'b64_json')
+  form.set('size', 'auto')
+  if (settings.mode === 'apikey') {
+    form.set('output_format', 'png')
+    form.set('quality', 'high')
+  }
+  for (const { filePath, role } of imageEntries) {
+    const bytes = await fs.readFile(filePath)
+    form.append('image[]', new Blob([bytes], { type: await detectImageMime(filePath) }), `${role}${path.extname(filePath)}`)
+  }
+  return { headers, body: form }
+}
+
+function parseUsage(value: Record<string, unknown> | undefined, model: string, pricePerImageUsd: number | null): ProviderUsage {
+  const inputTokens = numberValue(value, ['input_tokens', 'prompt_tokens', 'inputTokens'])
+  const outputTokens = numberValue(value, ['output_tokens', 'completion_tokens', 'outputTokens'])
+  const totalTokens = numberValue(value, ['total_tokens', 'totalTokens']) ?? (inputTokens !== undefined && outputTokens !== undefined ? inputTokens + outputTokens : undefined)
+  const reportedCost = numberValue(value, ['cost_usd', 'costUsd', 'cost'])
+  return { provider: 'openai-compatible', model, inputTokens, outputTokens, totalTokens, raw: value, ...(reportedCost !== undefined ? { costUsd: reportedCost, costKind: 'actual' as const } : pricePerImageUsd !== null ? { costUsd: pricePerImageUsd, costKind: 'estimated' as const } : {}) }
+}
+
+function numberValue(value: Record<string, unknown> | undefined, keys: string[]): number | undefined {
+  if (!value) return undefined
+  for (const key of keys) {
+    const candidate = value[key]
+    if (typeof candidate === 'number' && Number.isFinite(candidate)) return candidate
+  }
+  return undefined
 }
 
 async function downloadResult(url: string, signal: AbortSignal): Promise<Buffer> {
   const response = await fetch(url, { signal })
-  if (!response.ok) throw new Error(`无法下载图像编辑结果（HTTP ${response.status}）。`)
+  if (!response.ok) throw new Error(`无法下载图像服务结果（HTTP ${response.status}）。`)
   return Buffer.from(await response.arrayBuffer())
 }
 
-function mimeFor(filePath: string): string {
+/** Detects the real image content type from file magic bytes so multipart
+ * uploads match what the image service inspects, not just the file extension. */
+export async function detectImageMime(filePath: string): Promise<string> {
+  const handle = await fs.open(filePath, 'r')
+  try {
+    const buffer = Buffer.alloc(16)
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
+    const head = buffer.subarray(0, bytesRead)
+    if (head.length >= 8 && head.subarray(0, 8).equals(PNG_MAGIC)) return 'image/png'
+    if (head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return 'image/jpeg'
+    if (head.length >= 12 && head.subarray(0, 4).toString('ascii') === 'RIFF' && head.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp'
+    if (head.length >= 4 && head.subarray(0, 4).toString('ascii') === 'GIF8') return 'image/gif'
+    if (head.length >= 2 && head[0] === 0x42 && head[1] === 0x4d) return 'image/bmp'
+    if (head.length >= 4 && (head.subarray(0, 4).toString('latin1') === 'II*\u0000' || head.subarray(0, 4).toString('latin1') === 'MM\u0000*')) return 'image/tiff'
+    return extensionMime(filePath)
+  } finally {
+    await handle.close()
+  }
+}
+
+function extensionMime(filePath: string): string {
   switch (path.extname(filePath).toLowerCase()) {
     case '.jpg':
     case '.jpeg':
@@ -136,12 +251,20 @@ function mimeFor(filePath: string): string {
 
 function decodeImage(value: string): Buffer {
   const output = Buffer.from(value.startsWith('data:') ? value.slice(value.indexOf(',') + 1) : value, 'base64')
-  if (output.length < 64) throw new Error('图像编辑服务返回的图像数据无效。')
+  if (output.length < 64) throw new Error('图像服务返回的图片数据无效。')
   return output
 }
 
 function compactMessage(value: string): string {
-  return value.replace(/\s+/g, ' ').trim().slice(0, 360) || '未提供错误详情'
+  return value.replace(/\s+/g, ' ').trim().slice(0, 360) || '未提供错误详情。'
+}
+
+function extractUpstreamError(payload: ImagesEditResult): string | null {
+  const message = payload.error?.message
+  if (typeof message === 'string' && message.length > 0) return `图像服务返回异常：${message}`
+  const responseImage = payload.output?.find((item) => item.type === 'image_generation_call')
+  if (responseImage?.action && responseImage.action !== 'edit') return `Responses 图像动作不是 edit，而是 ${responseImage.action}。`
+  return null
 }
 
 function isRetryableStatus(status: number): boolean {
@@ -155,8 +278,8 @@ function retryDelay(response: Response, attempt: number): number {
 }
 
 function readableError(error: unknown): string {
-  if (error instanceof Error && error.name === 'AbortError') return '图像编辑服务响应超时（2 分钟），该渲染项已标记为失败。'
-  return error instanceof Error ? error.message : '图像编辑服务生成失败。'
+  if (error instanceof Error && error.name === 'AbortError') return '图像服务响应超时（2.5 分钟），该渲染项已标记为失败。'
+  return error instanceof Error ? error.message : '图像服务生成失败。'
 }
 
 const delay = (milliseconds: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, milliseconds))

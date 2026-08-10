@@ -8,5 +8,9 @@
 .provider-chatgpt { grid-column: span 2; display: grid; gap: 8px; align-content: start; }
 .provider-actions { display: flex; gap: 8px; padding-top: 2px; }
 .provider-security-note { color: #66809a !important; font-size: 11px !important; }
+.provider-hint { grid-column: span 2; font-size: 11px; font-weight: 600; padding: 6px 9px; border-radius: 6px; }
+.provider-hint.ok { color: #1d6f3f; background: #e6f6ec; }
+.provider-hint.warn { color: #a06d27; background: #fff0d9; }
+.provider-hint.error { color: #b3372e; background: #fdecea; }
 .provider-settings code { padding: 1px 4px; color: #396d99; background: #e9f4fc; border-radius: 3px; }
 .simulated-badge { color: #a06d27; background: #fff0d9; }

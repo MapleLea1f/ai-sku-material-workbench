@@ -11,7 +11,7 @@
   "scripts": {
     "dev": "electron-vite dev",
     "build": "tsc -p tsconfig.main.json && tsc --noEmit -p tsconfig.renderer.json && electron-vite build",
-    "test": "node --experimental-strip-types --test tests/core.test.ts tests/image-provider.test.ts",
+    "test": "node --experimental-strip-types --test tests/core.test.ts tests/product-code.test.ts tests/image-provider.test.ts",
     "test:integration": "tsc -p tsconfig.integration.json && copy /Y tests\\integration-cjs-package.json .cache\\integration-test\\package.json > NUL && set ELECTRON_RUN_AS_NODE=1&& electron --test .cache\\integration-test\\tests\\import.integration.test.js",
     "package:win": "pnpm run build && electron-builder --win nsis"
   },

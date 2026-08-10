@@ -1,5 +1,6 @@
 import Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
+import { classifyBaselineImage } from '../shared/domain'
 import type {
   Asset,
   AssetGroup,
@@ -32,12 +33,14 @@ export interface RenderVersionRecord {
   versionNumber: number
   outputPath: string | null
   finalOutputPath?: string | null
+  promptOverride?: string | null
   status: RenderStatus
   createdAt: string
   renderItemId: string
   sourceAssetVersionId: string
   materialGroupId: string
   precheckJson: string | null
+  usageJson?: string | null
 }
 
 export interface TaskRow {
@@ -143,6 +146,7 @@ export class WorkbenchDatabase {
         final_output_path TEXT,
         status TEXT NOT NULL CHECK(status IN ('queued','processing','needs_review','approved','failed')),
         precheck_json TEXT,
+        usage_json TEXT,
         created_at TEXT NOT NULL,
         UNIQUE(render_item_id, version_number)
       );
@@ -159,6 +163,12 @@ export class WorkbenchDatabase {
     const columns = this.db.prepare('PRAGMA table_info(render_versions)').all() as Array<{ name: string }>
     if (!columns.some((column) => column.name === 'final_output_path')) {
       this.db.exec('ALTER TABLE render_versions ADD COLUMN final_output_path TEXT')
+    }
+    if (!columns.some((column) => column.name === 'usage_json')) {
+      this.db.exec('ALTER TABLE render_versions ADD COLUMN usage_json TEXT')
+    }
+    if (!columns.some((column) => column.name === 'prompt_override')) {
+      this.db.exec('ALTER TABLE render_versions ADD COLUMN prompt_override TEXT')
     }
   }
 
@@ -342,8 +352,8 @@ export class WorkbenchDatabase {
   }
 
   insertRenderVersion(record: RenderVersionRecord): void {
-    this.db.prepare(`INSERT INTO render_versions(id,render_item_id,version_number,source_asset_version_id,material_group_id,output_path,status,precheck_json,created_at)
-      VALUES (@id,@renderItemId,@versionNumber,@sourceAssetVersionId,@materialGroupId,@outputPath,@status,@precheckJson,@createdAt)`).run(record)
+    this.db.prepare(`INSERT INTO render_versions(id,render_item_id,version_number,source_asset_version_id,material_group_id,output_path,status,precheck_json,usage_json,prompt_override,created_at)
+      VALUES (@id,@renderItemId,@versionNumber,@sourceAssetVersionId,@materialGroupId,@outputPath,@status,@precheckJson,@usageJson,@promptOverride,@createdAt)`).run(record)
   }
 
   setTaskStatus(taskId: string, status: TaskStatus): void {
@@ -354,21 +364,22 @@ export class WorkbenchDatabase {
     this.db.prepare('UPDATE render_items SET status = ? WHERE id = ?').run(status, itemId)
   }
 
-  updateRenderVersion(id: string, patch: { outputPath?: string; finalOutputPath?: string | null; status?: RenderStatus; precheck?: PrecheckResult | null }): void {
+  updateRenderVersion(id: string, patch: { outputPath?: string; finalOutputPath?: string | null; status?: RenderStatus; precheck?: PrecheckResult | null; usage?: unknown }): void {
     const current = this.getRenderVersion(id)
     if (!current) throw new Error('生成版本不存在')
-    this.db.prepare('UPDATE render_versions SET output_path = ?, final_output_path = ?, status = ?, precheck_json = ? WHERE id = ?').run(
+    this.db.prepare('UPDATE render_versions SET output_path = ?, final_output_path = ?, status = ?, precheck_json = ?, usage_json = ? WHERE id = ?').run(
       patch.outputPath ?? current.outputPath,
       patch.finalOutputPath === undefined ? current.finalOutputPath : patch.finalOutputPath,
       patch.status ?? current.status,
       patch.precheck === undefined ? current.precheckJson : JSON.stringify(patch.precheck),
+      patch.usage === undefined ? current.usageJson : JSON.stringify(patch.usage),
       id
     )
   }
 
   getRenderVersion(id: string): RenderVersionRecord | null {
     return (this.db.prepare(`SELECT id,render_item_id as renderItemId,version_number as versionNumber,source_asset_version_id as sourceAssetVersionId,
-      material_group_id as materialGroupId,output_path as outputPath,final_output_path as finalOutputPath,status,precheck_json as precheckJson,created_at as createdAt FROM render_versions WHERE id = ?`).get(id) as RenderVersionRecord | undefined) ?? null
+      material_group_id as materialGroupId,output_path as outputPath,final_output_path as finalOutputPath,prompt_override as promptOverride,status,precheck_json as precheckJson,usage_json as usageJson,created_at as createdAt FROM render_versions WHERE id = ?`).get(id) as RenderVersionRecord | undefined) ?? null
   }
 
   getRenderItem(id: string): RenderRecord | null {
@@ -376,15 +387,21 @@ export class WorkbenchDatabase {
       material_group_id as materialGroupId,target_code as targetCode,status,created_at as createdAt FROM render_items WHERE id = ?`).get(id) as RenderRecord | undefined) ?? null
   }
 
-  getRenderVersionInput(versionId: string): { version: RenderVersionRecord; item: RenderRecord; source: Asset; materials: Asset[]; prompt: string } | null {
+  getRenderVersionInput(versionId: string): { version: RenderVersionRecord; item: RenderRecord; source: Asset; materials: Asset[]; productReferences: Asset[]; sourceImageRole: 'scene' | 'standard'; prompt: string } | null {
     const version = this.getRenderVersion(versionId)
     if (!version) return null
     const item = this.getRenderItem(version.renderItemId)
     if (!item) return null
     const source = this.getAsset(item.baselineAssetId)
     const materials = this.listGroupAssets(item.materialGroupId)
+    const sourceImageRole = source ? (classifyBaselineImage(source.name) === 'scene' ? 'scene' : 'standard') : 'standard' as const
+    const task = this.getTask(item.taskId)
+    const productReferences = task
+      ? this.listGroupAssets(task.baselineGroupId).filter((asset) => asset.id !== item.baselineAssetId && classifyBaselineImage(asset.name) === 'standard')
+      : []
     const snapshot = this.db.prepare('SELECT prompt FROM task_snapshots WHERE id = ?').get(item.snapshotId) as { prompt: string } | undefined
-    return source && snapshot ? { version, item, source, materials, prompt: snapshot.prompt } : null
+    const prompt = version.promptOverride ?? snapshot?.prompt
+    return source && prompt ? { version, item, source, materials, productReferences, sourceImageRole, prompt } : null
   }
 
   listQueuedVersions(): string[] {
@@ -398,7 +415,7 @@ export class WorkbenchDatabase {
 
   latestVersionForItem(itemId: string): RenderVersionRecord | null {
     return (this.db.prepare(`SELECT id,render_item_id as renderItemId,version_number as versionNumber,source_asset_version_id as sourceAssetVersionId,
-      material_group_id as materialGroupId,output_path as outputPath,final_output_path as finalOutputPath,status,precheck_json as precheckJson,created_at as createdAt
+      material_group_id as materialGroupId,output_path as outputPath,final_output_path as finalOutputPath,prompt_override as promptOverride,status,precheck_json as precheckJson,usage_json as usageJson,created_at as createdAt
       FROM render_versions WHERE render_item_id = ? ORDER BY version_number DESC LIMIT 1`).get(itemId) as RenderVersionRecord | undefined) ?? null
   }
 
@@ -409,7 +426,7 @@ export class WorkbenchDatabase {
 
   listRenderVersions(itemId: string): RenderVersionRecord[] {
     return this.db.prepare(`SELECT id,render_item_id as renderItemId,version_number as versionNumber,source_asset_version_id as sourceAssetVersionId,
-      material_group_id as materialGroupId,output_path as outputPath,final_output_path as finalOutputPath,status,precheck_json as precheckJson,created_at as createdAt
+      material_group_id as materialGroupId,output_path as outputPath,final_output_path as finalOutputPath,prompt_override as promptOverride,status,precheck_json as precheckJson,usage_json as usageJson,created_at as createdAt
       FROM render_versions WHERE render_item_id = ? ORDER BY version_number DESC`).all(itemId) as RenderVersionRecord[]
   }
 
@@ -457,7 +474,7 @@ export class WorkbenchDatabase {
     if (uniqueIds.length > 900) throw new Error('一次最多导出 900 个输出文件')
     const filter = uniqueIds.length ? `AND rv.id IN (${uniqueIds.map(() => '?').join(',')})` : ''
     return this.db.prepare(`SELECT rv.id as versionId,ri.task_id as taskId,t.name as taskName,
-      COALESCE(g.code,g.name) as targetCode,g.name as targetName,a.name as baselineName,
+      ri.target_code as productCode,COALESCE(g.code,g.name) as targetCode,g.name as targetName,a.name as baselineName,
       COALESCE(rv.final_output_path,rv.output_path) as filePath,rv.created_at as createdAt
       FROM render_versions rv
       JOIN render_items ri ON ri.id = rv.render_item_id

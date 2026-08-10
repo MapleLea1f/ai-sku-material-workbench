@@ -21,8 +21,10 @@ export function isSupportedImage(filePath: string): boolean {
 }
 
 export function extractCandidateCode(value: string): string | null {
-  const matches = value.match(/[A-Za-z0-9]+-[A-Za-z0-9]+-[A-Za-z0-9]+/g)
-  return matches?.at(-1)?.toUpperCase() ?? null
+  const matches = value.toUpperCase().match(/[A-Z0-9]+(?:-[A-Z0-9]+){0,2}/g) ?? []
+  const validMatches = matches.filter((item) => /\d/.test(item.split('-')[0]))
+  const longestLength = Math.max(...validMatches.map((item) => item.split('-').length), 0)
+  return validMatches.filter((item) => item.split('-').length === longestLength).at(-1) ?? null
 }
 
 export function leafGroupName(filePath: string): string {

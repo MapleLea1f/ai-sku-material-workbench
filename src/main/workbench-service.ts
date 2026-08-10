@@ -25,7 +25,7 @@ import type {
   TaskSummary,
   WorkspaceSummary
 } from '../shared/domain'
-import { composePrompt } from '../shared/domain'
+import { classifyBaselineImage, composePrompt, membraneCodeFrom, parseProductCode, replaceMembraneCode } from '../shared/domain'
 import { ChatgptProxyManager } from './chatgpt-proxy'
 import { WorkbenchDatabase, type RenderRecord, type RenderVersionRecord } from './database'
 import { OpenAiImagesEditsProvider } from './images-edits-provider'
@@ -36,10 +36,33 @@ import { collectImages, ensureDirectory, extractCandidateCode, isSupportedImage,
 const DEFAULT_DISPLAY_NAME = '本机使用者'
 const WORKSPACE_FOLDERS = ['assets', 'thumbnails', 'tasks', 'exports', 'imports'] as const
 const MAX_CONCURRENT_RENDERS = 2
+const SIMULATED_RENDER_DEADLINE_MS = 180_000
+const REAL_RENDER_DEADLINE_MS = 8 * 60_000
+const IMAGE_PROVIDER_TEST_TIMEOUT_MS = 8 * 60_000
 
 interface ImportedAsset extends Asset {
   groupKey: string
   isNew: boolean
+}
+
+function sourceProductCode(asset: Asset, group: AssetGroup | null): string | null {
+  return asset.candidateCode ?? group?.code ?? extractCandidateCode(asset.name)
+}
+
+function resolveTargetMembraneCode(group: AssetGroup, assets: Asset[]): string | null {
+  const explicit = membraneCodeFrom(group.code)
+  if (explicit) return explicit
+  for (const asset of assets) {
+    const membrane = membraneCodeFrom(asset.candidateCode ?? extractCandidateCode(asset.name))
+    if (membrane) return membrane
+  }
+  return null
+}
+
+function outputProductCode(sourceCode: string | null, targetMembraneCode: string): string {
+  const parsed = sourceCode ? parseProductCode(sourceCode) : null
+  if (!parsed) return targetMembraneCode
+  return replaceMembraneCode(parsed.rawCode, targetMembraneCode)
 }
 
 export class WorkbenchService {
@@ -151,7 +174,7 @@ export class WorkbenchService {
         prompt: '仅将基准图产品外壳替换为参考图的棕色材质，保持产品结构、画幅与背景不变。',
         outputPath
       })
-      const status = await waitForProvider(provider, submitted.externalId, 135_000)
+      const status = await waitForProvider(provider, submitted.externalId, IMAGE_PROVIDER_TEST_TIMEOUT_MS)
       if (status.state !== 'completed' || !status.outputPath) {
         return { success: false, message: sanitizeProviderMessage(status.error ?? '真实服务未返回可用图片。'), durationMs: Date.now() - startedAt }
       }
@@ -159,7 +182,9 @@ export class WorkbenchService {
       if (!metadata.width || !metadata.height) {
         return { success: false, message: '真实服务返回的数据不是可读取的图片。', durationMs: Date.now() - startedAt }
       }
-      return { success: true, message: `测试生成成功：返回 ${metadata.width} × ${metadata.height} 图片。`, durationMs: Date.now() - startedAt }
+      await this.providerConfig.markEndpointVerified()
+      const verifiedMessage = '图像编辑测试成功，接口可用于材质替换任务。'
+      return { success: true, message: `${verifiedMessage} 返回 ${metadata.width} × ${metadata.height} 图片。`, durationMs: Date.now() - startedAt }
     } catch (error) {
       return { success: false, message: sanitizeProviderMessage(error instanceof Error ? error.message : '真实服务测试失败。'), durationMs: Date.now() - startedAt }
     } finally {
@@ -350,8 +375,25 @@ export class WorkbenchService {
     if (!input.materialGroupIds.length) throw new Error('请至少选择一张目标膜色参考图')
     const validMaterials = input.materialGroupIds.map((id) => db.getGroup(id)).filter((group): group is AssetGroup => Boolean(group && group.type === 'material'))
     if (validMaterials.length !== input.materialGroupIds.length) throw new Error('目标膜色参考图无效')
+    const baselineAssets = db.listGroupAssets(baseline.id)
+    const baselineMembranes = new Set<string>()
+    for (const asset of baselineAssets) {
+      const membrane = membraneCodeFrom(sourceProductCode(asset, baseline))
+      if (membrane) baselineMembranes.add(membrane)
+    }
+    if (baselineMembranes.size > 1) {
+      throw new Error(`标准图组包含多个膜色编码：${[...baselineMembranes].join('、')}。请拆分图组或编辑编码后再创建任务。`)
+    }
+    const targetMembranes = validMaterials.map((group) => resolveTargetMembraneCode(group, db.listGroupAssets(group.id)))
+    if (targetMembranes.some((code) => !code)) {
+      throw new Error('目标膜色组缺少膜色编码，请在素材库中编辑“标记 / 编码”为 FZxx 格式后再创建任务。')
+    }
     const id = makeId()
-    db.createTask({ id, name: input.name.trim() || `${baseline.name} 材质替换`, baselineGroupId: input.baselineGroupId, promptExtra: input.promptExtra, materialGroupIds: input.materialGroupIds })
+    const materialLabels = validMaterials.map((group, index) => `${targetMembranes[index]} ${group.name}`)
+    const materialSummary = materialLabels.length > 3 ? `${materialLabels.slice(0, 3).join('、')}等 ${materialLabels.length} 个膜色` : materialLabels.join('、')
+    const generatedName = `${baseline.name}｜材质替换｜${materialSummary}`
+    const taskName = input.name.trim() ? `${input.name.trim()}｜${baseline.name}｜${materialSummary}` : generatedName
+    db.createTask({ id, name: taskName, baselineGroupId: input.baselineGroupId, promptExtra: input.promptExtra, materialGroupIds: input.materialGroupIds })
     return id
   }
 
@@ -404,15 +446,19 @@ export class WorkbenchService {
     const db = this.requireDb()
     const task = db.getTask(taskId)
     if (!task) throw new Error('任务不存在')
+    this.assertRenderQueueSupported()
     if (task.status !== 'draft') throw new Error('该任务已提交，需对单张结果执行重跑')
-    const baselineAssets = db.listGroupAssets(task.baselineGroupId)
+    const allBaselineAssets = db.listGroupAssets(task.baselineGroupId)
+    const excludedDesignAssets = allBaselineAssets.filter((asset) => classifyBaselineImage(asset.name) === 'design')
+    const baselineAssets = allBaselineAssets.filter((asset) => classifyBaselineImage(asset.name) !== 'design')
     const materialGroups = db.listTaskMaterialGroups(taskId)
-    if (!baselineAssets.length || !materialGroups.length) throw new Error('任务缺少基准图或目标膜色')
+    if (!baselineAssets.length || !materialGroups.length) throw new Error('任务缺少可用于换色的基准图或目标膜色')
 
     const prompt = composePrompt(task.promptExtra)
     const manifest = {
       baselineGroupId: task.baselineGroupId,
       baselineAssets: baselineAssets.map(this.manifestAsset),
+      excludedDesignAssets: excludedDesignAssets.map(this.manifestAsset),
       materialGroups: materialGroups.map((group) => ({ ...group, assets: db.listGroupAssets(group.id).map(this.manifestAsset) })),
       promptVersion: 'v1',
       queuedAt: new Date().toISOString()
@@ -432,7 +478,10 @@ export class WorkbenchService {
             baselineAssetId: baselineAsset.id,
             baselineVersionId: baselineAsset.versionId,
             materialGroupId: materialGroup.id,
-            targetCode: materialGroup.code,
+            targetCode: outputProductCode(
+              sourceProductCode(baselineAsset, db.getGroup(task.baselineGroupId)),
+              resolveTargetMembraneCode(materialGroup, db.listGroupAssets(materialGroup.id)) ?? materialGroup.code ?? materialGroup.name
+            ),
             status: 'queued',
             createdAt: new Date().toISOString()
           })
@@ -445,6 +494,8 @@ export class WorkbenchService {
             outputPath: null,
             status: 'queued',
             precheckJson: null,
+            usageJson: null,
+            promptOverride: null,
             createdAt: new Date().toISOString()
           })
           versionIds.push(versionId)
@@ -483,13 +534,20 @@ export class WorkbenchService {
     db.setApproved(versionId, finalPath)
   }
 
-  rerunRender(itemId: string): void {
+  rerunRender(itemId: string, promptExtra?: string): void {
     const db = this.requireDb()
     const item = db.getRenderItem(itemId)
     if (!item) throw new Error('渲染项不存在')
+    this.assertRenderQueueSupported()
+    if (item.status === 'queued' || item.status === 'processing') throw new Error('该渲染项正在生成中，请等待当前结果完成后再重新生成')
     const latest = db.latestVersionForItem(itemId)
     if (!latest) throw new Error('渲染版本不存在')
+    if (latest.status === 'queued' || latest.status === 'processing') throw new Error('该渲染版本正在生成中，请等待当前结果完成后再重新生成')
     const versionId = makeId()
+    const extra = promptExtra?.trim()
+    const promptOverride = extra
+      ? composePrompt([db.getTask(item.taskId)?.promptExtra, extra].filter(Boolean).join('\n'))
+      : null
     db.insertRenderVersion({
       id: versionId,
       renderItemId: itemId,
@@ -499,6 +557,8 @@ export class WorkbenchService {
       outputPath: null,
       status: 'queued',
       precheckJson: null,
+      usageJson: null,
+      promptOverride,
       createdAt: new Date().toISOString()
     })
     db.setRenderItemStatus(itemId, 'queued')
@@ -544,7 +604,7 @@ export class WorkbenchService {
     const zip = new AdmZip()
     for (const output of outputs) {
       await fs.access(output.filePath)
-      const folder = path.join(this.taskFolderName({ id: output.taskId, name: output.taskName }), safeFileName(output.targetCode))
+      const folder = safeFileName(output.productCode || output.targetCode || output.taskName)
       zip.addLocalFile(output.filePath, folder, path.basename(output.filePath))
     }
     const stamp = new Date().toISOString().replace(/[:.]/g, '-')
@@ -628,7 +688,7 @@ export class WorkbenchService {
     if (this.schedulingQueue) return
     this.schedulingQueue = true
     try {
-      while (this.activeRenderCount < MAX_CONCURRENT_RENDERS && this.pending.size) {
+      while (this.activeRenderCount < this.maxConcurrentRenders() && this.pending.size) {
         const next = this.pending.values().next().value as string | undefined
         if (!next) break
         this.pending.delete(next)
@@ -649,6 +709,12 @@ export class WorkbenchService {
     const db = this.requireDb()
     const input = db.getRenderVersionInput(versionId)
     if (!input) return
+    if (!this.provider.supportsImageEdit()) {
+      db.updateRenderVersion(versionId, { status: 'failed', precheck: { passed: false, checks: [{ name: '生成服务', passed: false, detail: '当前图像接口不支持图片编辑。请在设置中使用以 /v1/images/edits 结尾的接口，或切回本地模拟器。' }] } })
+      db.setRenderItemStatus(input.item.id, 'failed')
+      db.refreshTaskStatus(input.item.taskId)
+      return
+    }
     db.updateRenderVersion(versionId, { status: 'processing' })
     db.setRenderItemStatus(input.item.id, 'processing')
     db.setTaskStatus(input.item.taskId, 'processing')
@@ -658,17 +724,24 @@ export class WorkbenchService {
         renderCorrelationId: input.item.id,
         sourceImagePath: input.source.storedPath,
         materialReferencePaths: input.materials.map((asset) => asset.storedPath),
+        productReferencePaths: input.sourceImageRole === 'scene' ? input.productReferences.map((asset) => asset.storedPath) : [],
         prompt: input.prompt,
+        sourceImageRole: input.sourceImageRole,
         outputPath
       })
+      const deadline = Date.now() + (this.provider instanceof OpenAiImagesEditsProvider ? REAL_RENDER_DEADLINE_MS : SIMULATED_RENDER_DEADLINE_MS)
       let status = await this.provider.getStatus(submitted.externalId)
       while (status.state === 'queued' || status.state === 'processing') {
+        if (Date.now() >= deadline) {
+          await this.provider.cancel(submitted.externalId)
+          throw new Error(`图像服务在 ${Math.round(deadline / 60_000)} 分钟内未返回结果，任务已自动失败。`)
+        }
         await delay(180)
         status = await this.provider.getStatus(submitted.externalId)
       }
       if (status.state !== 'completed' || !status.outputPath) throw new Error(status.error ?? '图像服务未返回结果')
       const precheck = await this.runPrecheck(input.source, status.outputPath)
-      db.updateRenderVersion(versionId, { outputPath: status.outputPath, status: 'needs_review', precheck })
+      db.updateRenderVersion(versionId, { outputPath: status.outputPath, status: 'needs_review', precheck, usage: status.usage })
       db.setRenderItemStatus(input.item.id, 'needs_review')
       db.refreshTaskStatus(input.item.taskId)
     } catch (error) {
@@ -692,19 +765,43 @@ export class WorkbenchService {
     const workspace = this.requireWorkspace()
     const task = db.getTask(item.taskId)
     const targetGroup = db.getGroup(item.materialGroupId)
+    const source = db.getAsset(item.baselineAssetId)
     if (!task || !targetGroup || targetGroup.type !== 'material') throw new Error('任务或目标膜色不存在')
     const baselineGroup = db.getGroup(task.baselineGroupId)
-    const targetCode = targetGroup.code || targetGroup.name
+    const targetCode = item.targetCode || resolveTargetMembraneCode(targetGroup, db.listGroupAssets(targetGroup.id)) || targetGroup.name
     const sourceStem = path.basename(sourceName, path.extname(sourceName))
-    const baselineCode = baselineGroup?.code ?? extractCandidateCode(sourceStem)
-    const outputStem = baselineCode && sourceStem.includes(baselineCode)
-      ? sourceStem.replace(baselineCode, targetCode)
+    const baselineCode = sourceProductCode(source ?? ({ candidateCode: null } as Asset), baselineGroup) ?? extractCandidateCode(sourceStem)
+    const outputStem = baselineCode && sourceStem.toUpperCase().includes(baselineCode.toUpperCase())
+      ? sourceStem.replace(new RegExp(baselineCode, 'i'), targetCode)
       : `${targetCode}_${sourceStem.replace(/^[\s_-]+/, '')}`
     return path.join(workspace, 'tasks', this.taskFolderName(task), 'outputs', safeFileName(targetCode), `${safeFileName(outputStem)}.png`)
   }
 
   private taskFolderName(task: { id: string; name: string }): string {
     return `${safeFileName(task.name)}__${task.id.slice(0, 8)}`
+  }
+
+  private async structuralSimilarity(leftPath: string, rightPath: string): Promise<number> {
+    const read = (file: string) => sharp(file).resize(48, 48, { fit: 'fill' }).grayscale().raw().toBuffer()
+    const [left, right] = await Promise.all([read(leftPath), read(rightPath)])
+    const n = Math.min(left.length, right.length)
+    let sumX = 0
+    let sumY = 0
+    let sumXX = 0
+    let sumYY = 0
+    let sumXY = 0
+    for (let i = 0; i < n; i += 1) {
+      const x = left.readUInt8(i)
+      const y = right.readUInt8(i)
+      sumX += x
+      sumY += y
+      sumXX += x * x
+      sumYY += y * y
+      sumXY += x * y
+    }
+    const denominator = Math.sqrt((n * sumXX - sumX * sumX) * (n * sumYY - sumY * sumY))
+    if (denominator === 0) return 1
+    return Math.max(-1, Math.min(1, (n * sumXY - sumX * sumY) / denominator))
   }
 
   private async runPrecheck(source: Asset, outputPath: string): Promise<PrecheckResult> {
@@ -717,6 +814,15 @@ export class WorkbenchService {
       const lowVariation = stats.channels.every((channel) => channel.stdev < 1.2)
       const veryDark = stats.channels.every((channel) => channel.mean < 4)
       checks.push({ name: '空白或黑图', passed: !lowVariation && !veryDark, detail: (!lowVariation && !veryDark) ? '未检测到纯色或黑图' : '疑似空白图或黑图，请人工确认' })
+
+      const similarity = await this.structuralSimilarity(source.storedPath, outputPath)
+      if (similarity < 0.25) {
+        checks.push({ name: '构图保持', passed: false, detail: `生成结果与原图构图相似度仅 ${similarity.toFixed(2)}，疑似未按原图编辑（膜色图可能被当成了主体）。请确认接口是否真正支持多图编辑。` })
+      } else if (similarity < 0.5) {
+        checks.push({ name: '构图保持', passed: true, detail: `与原图相似度 ${similarity.toFixed(2)}，偏低，建议人工确认是否保留了原构图。` })
+      } else {
+        checks.push({ name: '构图保持', passed: true, detail: `与原图构图相似度 ${similarity.toFixed(2)}` })
+      }
     } catch (error) {
       checks.push({ name: '图片可读性', passed: false, detail: error instanceof Error ? error.message : '读取失败' })
     }
@@ -734,9 +840,14 @@ export class WorkbenchService {
       outputPath: version.outputPath,
       status: version.status,
       precheck: version.precheckJson ? JSON.parse(version.precheckJson) as PrecheckResult : null,
+      usage: version.usageJson ? JSON.parse(version.usageJson) : null,
       createdAt: version.createdAt
     }))
     return { id: item.id, taskId: item.taskId, baselineAsset, materialGroup: materialGroup as MaterialGroup, status: item.status, versions }
+  }
+
+  private maxConcurrentRenders(): number {
+    return this.provider instanceof OpenAiImagesEditsProvider ? 1 : MAX_CONCURRENT_RENDERS
   }
 
   private async refreshImageProvider(): Promise<void> {
@@ -760,6 +871,12 @@ export class WorkbenchService {
     this.provider = proxy && (await proxy.ensureRunning())
       ? new OpenAiImagesEditsProvider(settings)
       : new SimulatedMaterialProvider()
+  }
+
+  private assertRenderQueueSupported(): void {
+    if (!this.provider.supportsImageEdit()) {
+      throw new Error('当前图像接口不支持图片编辑。请在设置中使用以 /v1/images/edits 结尾的接口，或切回本地模拟器。')
+    }
   }
 
   private async ensureChatgptProxy(): Promise<ChatgptProxyManager | null> {

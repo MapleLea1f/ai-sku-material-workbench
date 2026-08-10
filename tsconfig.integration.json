@@ -5,6 +5,10 @@
     "moduleResolution": "Node",
     "strict": true,
     "esModuleInterop": true,
+    "baseUrl": ".",
+    "paths": {
+      "@openai-oauth/local/auth-file": ["node_modules/@openai-oauth/local/dist/auth-file-entry.d.ts"]
+    },
     "skipLibCheck": true,
     "rootDir": ".",
     "outDir": ".cache/integration-test",

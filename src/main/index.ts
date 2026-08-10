@@ -64,13 +64,17 @@ function registerIpc(): void {
   ipcMain.handle('tasks:queue', (_event, taskId: string) => service.queueTask(taskId))
   ipcMain.handle('tasks:queue-batch', (_event, taskIds: string[]) => service.queueTasks(taskIds))
   ipcMain.handle('renders:approve', (_event, versionId: string) => service.approveRender(versionId))
-  ipcMain.handle('renders:rerun', (_event, renderItemId: string) => service.rerunRender(renderItemId))
+  ipcMain.handle('renders:rerun', (_event, renderItemId: string, promptExtra?: string) => service.rerunRender(renderItemId, promptExtra))
   ipcMain.handle('exports:create', (_event, taskId: string) => service.exportApproved(taskId))
   ipcMain.handle('outputs:list', () => service.listManagedOutputs())
   ipcMain.handle('outputs:export', (_event, versionIds: string[]) => service.exportManagedOutputs(versionIds))
   ipcMain.handle('tasks:open-output-folder', async (_event, taskId: string) => {
     const error = await shell.openPath(await service.getTaskOutputFolder(taskId))
     if (error) throw new Error(`无法打开任务输出文件夹：${error}`)
+  })
+  ipcMain.handle('system:open-path', async (_event, targetPath: string) => {
+    const error = await shell.openPath(targetPath)
+    if (error) throw new Error(`无法打开路径：${error}`)
   })
   ipcMain.handle('settings:display-name', (_event, name: string) => service.setDisplayName(name))
   ipcMain.handle('settings:image-provider-status', () => service.getImageProviderStatus())

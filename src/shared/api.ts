@@ -33,7 +33,7 @@ export interface WorkbenchApi {
   queueTask(taskId: string): Promise<void>
   queueTasks(taskIds: string[]): Promise<BatchQueueResult>
   approveRender(versionId: string): Promise<void>
-  rerunRender(renderItemId: string): Promise<void>
+  rerunRender(renderItemId: string, promptExtra?: string): Promise<void>
   exportApproved(taskId: string): Promise<ExportResult[]>
   listManagedOutputs(): Promise<ManagedOutput[]>
   exportManagedOutputs(versionIds: string[]): Promise<BatchExportResult>

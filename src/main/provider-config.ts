@@ -1,30 +1,49 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import type { ImageProviderMode, ImageProviderSettings, ImageProviderStatus } from '../shared/domain'
+import type { ImageEndpointProtocol, ImageProviderMode, ImageProviderSettings, ImageProviderStatus } from '../shared/domain'
 
 export const DEFAULT_API_KEY_BASE_URL = 'https://api.openai.com/v1'
 export const DEFAULT_API_KEY_IMAGE_MODEL = 'gpt-image-1'
 export const DEFAULT_CHATGPT_PROXY_PORT = 10531
 export const DEFAULT_CHATGPT_IMAGE_MODEL = 'gpt-image-2'
+export const DEFAULT_IMAGE_EDIT_PATH = '/images/edits'
+export const DEFAULT_RESPONSES_PATH = '/responses'
 
 export function chatgptProxyBaseUrl(port: number): string {
   return `http://127.0.0.1:${port}/v1`
 }
 
+export function detectEndpointProtocol(url: string): ImageEndpointProtocol {
+  try {
+    const pathname = new URL(url).pathname.toLowerCase()
+    if (pathname.endsWith('/images/edits')) return 'edits'
+    if (pathname.endsWith('/responses')) return 'responses'
+    if (pathname.endsWith('/images/generations')) return 'generations'
+    return 'unknown'
+  } catch {
+    return 'unknown'
+  }
+}
+
 interface StoredProviderConfig {
   mode: ImageProviderMode
   baseUrl?: string
+  endpointUrl?: string
+  endpointVerified?: boolean
   model?: string
   encryptedApiKey?: string
   chatgptProxyPort?: number
+  pricePerImageUsd?: number
 }
 
 export interface ActiveImageProviderSettings {
   mode: 'apikey' | 'chatgpt'
-  baseUrl: string
+  endpointUrl: string
+  endpointProtocol: ImageEndpointProtocol
   model: string
   apiKey: string | null
   chatgptProxyPort: number
+  pricePerImageUsd: number | null
 }
 
 export interface ProviderConfigStoreDeps {
@@ -66,36 +85,47 @@ export class ProviderConfigStore {
     const config = await this.read()
     const mode = normalizeMode(config.mode)
     if (mode === 'apikey') {
+      const endpointUrl = config.endpointUrl ?? migrateLegacyBaseUrl(config.baseUrl) ?? `${DEFAULT_API_KEY_BASE_URL}${DEFAULT_IMAGE_EDIT_PATH}`
       return {
         mode,
         configured: Boolean(await this.decryptValue(config.encryptedApiKey ?? '')),
-        baseUrl: config.baseUrl ?? DEFAULT_API_KEY_BASE_URL,
+        endpointUrl,
+        endpointProtocol: detectEndpointProtocol(endpointUrl),
+        endpointVerified: config.endpointVerified ?? false,
         model: config.model ?? DEFAULT_API_KEY_IMAGE_MODEL,
         chatgptLoggedIn: false,
         proxyRunning: false,
-        proxyPort: null
+        proxyPort: null,
+        pricePerImageUsd: config.pricePerImageUsd ?? null
       }
     }
     if (mode === 'chatgpt') {
       const proxyPort = config.chatgptProxyPort ?? DEFAULT_CHATGPT_PROXY_PORT
+      const endpointUrl = `${chatgptProxyBaseUrl(proxyPort)}${DEFAULT_IMAGE_EDIT_PATH}`
       return {
         mode,
         configured: true,
-        baseUrl: chatgptProxyBaseUrl(proxyPort),
+        endpointUrl,
+        endpointProtocol: 'edits',
+        endpointVerified: false,
         model: config.model ?? DEFAULT_CHATGPT_IMAGE_MODEL,
         chatgptLoggedIn: false,
         proxyRunning: false,
-        proxyPort
+        proxyPort,
+        pricePerImageUsd: config.pricePerImageUsd ?? null
       }
     }
     return {
       mode: 'simulated',
       configured: true,
-      baseUrl: null,
+      endpointUrl: null,
+      endpointProtocol: null,
+      endpointVerified: false,
       model: null,
       chatgptLoggedIn: false,
       proxyRunning: false,
-      proxyPort: null
+      proxyPort: null,
+      pricePerImageUsd: null
     }
   }
 
@@ -105,22 +135,28 @@ export class ProviderConfigStore {
     if (mode === 'apikey') {
       const apiKey = await this.decryptValue(config.encryptedApiKey ?? '')
       if (!apiKey) return null
+      const endpointUrl = config.endpointUrl ?? migrateLegacyBaseUrl(config.baseUrl) ?? `${DEFAULT_API_KEY_BASE_URL}${DEFAULT_IMAGE_EDIT_PATH}`
       return {
         mode,
-        baseUrl: config.baseUrl ?? DEFAULT_API_KEY_BASE_URL,
+        endpointUrl,
+        endpointProtocol: detectEndpointProtocol(endpointUrl),
         model: config.model ?? DEFAULT_API_KEY_IMAGE_MODEL,
         apiKey,
-        chatgptProxyPort: DEFAULT_CHATGPT_PROXY_PORT
+        chatgptProxyPort: DEFAULT_CHATGPT_PROXY_PORT,
+        pricePerImageUsd: config.pricePerImageUsd ?? null
       }
     }
     if (mode === 'chatgpt') {
       const proxyPort = config.chatgptProxyPort ?? DEFAULT_CHATGPT_PROXY_PORT
+      const endpointUrl = `${chatgptProxyBaseUrl(proxyPort)}${DEFAULT_IMAGE_EDIT_PATH}`
       return {
         mode,
-        baseUrl: chatgptProxyBaseUrl(proxyPort),
+        endpointUrl,
+        endpointProtocol: 'edits',
         model: config.model ?? DEFAULT_CHATGPT_IMAGE_MODEL,
         apiKey: null,
-        chatgptProxyPort: proxyPort
+        chatgptProxyPort: proxyPort,
+        pricePerImageUsd: config.pricePerImageUsd ?? null,
       }
     }
     return null
@@ -134,22 +170,34 @@ export class ProviderConfigStore {
       return
     }
     if (mode === 'apikey') {
-      const baseUrl = normalizeBaseUrl(input.baseUrl || DEFAULT_API_KEY_BASE_URL)
+      const endpointUrl = normalizeEndpointUrl(input.endpointUrl || existing.endpointUrl || migrateLegacyBaseUrl(existing.baseUrl) || `${DEFAULT_API_KEY_BASE_URL}${DEFAULT_IMAGE_EDIT_PATH}`)
       const model = input.model?.trim() || DEFAULT_API_KEY_IMAGE_MODEL
-      if (isDallE3(model)) {
-        throw new Error('openai/dall-e-3 仅适用于文生图，不能接收基准图和膜色参考图进行材质替换。请使用支持图片输入的图像编辑模型（如 gpt-image-1）。')
+      const endpointProtocol = detectEndpointProtocol(endpointUrl)
+      if (endpointProtocol !== 'edits' && endpointProtocol !== 'responses') {
+        throw new Error('材质替换必须使用 /v1/images/edits 或 /v1/responses 接口。/v1/images/generations 只支持文生图，不能接收原图和膜色参考图。')
+      }
+      if (endpointProtocol === 'edits' && isDallE3(model)) {
+        throw new Error('dall-e-3 does not support image editing.')
       }
       const suppliedApiKey = input.apiKey?.trim()
       const encryptedApiKey = suppliedApiKey ? await this.encryptValue(suppliedApiKey) : existing.encryptedApiKey
       if (!encryptedApiKey || !(await this.decryptValue(encryptedApiKey))) {
-        throw new Error('请填写真实图像服务的 API Key；密钥仅加密保存在当前 Windows 用户的本机配置中。')
+        throw new Error('Please enter a valid image API Key.')
       }
-      await this.write({ mode, baseUrl, model, encryptedApiKey })
+      const changed = endpointUrl !== (existing.endpointUrl ?? migrateLegacyBaseUrl(existing.baseUrl)) || model !== existing.model
+      await this.write({ mode, endpointUrl, endpointVerified: changed ? false : (existing.endpointVerified ?? false), model, encryptedApiKey, pricePerImageUsd: normalizePrice(input.pricePerImageUsd) })
       return
     }
     const proxyPort = normalizePort(input.chatgptProxyPort ?? existing.chatgptProxyPort ?? DEFAULT_CHATGPT_PROXY_PORT)
     const model = input.model?.trim() || existing.model || DEFAULT_CHATGPT_IMAGE_MODEL
-    await this.write({ ...existing, mode: 'chatgpt', model, chatgptProxyPort: proxyPort })
+    await this.write({ ...existing, mode: 'chatgpt', model, chatgptProxyPort: proxyPort, pricePerImageUsd: normalizePrice(input.pricePerImageUsd ?? existing.pricePerImageUsd) })
+  }
+
+  async markEndpointVerified(): Promise<void> {
+    const existing = await this.read()
+    if (existing.mode === 'apikey') {
+      await this.write({ ...existing, endpointVerified: true })
+    }
   }
 
   async useSimulatedProvider(): Promise<void> {
@@ -169,10 +217,13 @@ export class ProviderConfigStore {
       const value = JSON.parse(raw) as Partial<StoredProviderConfig>
       return {
         mode: normalizeMode(value.mode),
+        endpointUrl: typeof value.endpointUrl === 'string' ? value.endpointUrl : undefined,
         baseUrl: typeof value.baseUrl === 'string' ? value.baseUrl : undefined,
+        endpointVerified: typeof value.endpointVerified === 'boolean' ? value.endpointVerified : undefined,
         model: typeof value.model === 'string' ? value.model : undefined,
         encryptedApiKey: typeof value.encryptedApiKey === 'string' ? value.encryptedApiKey : undefined,
-        chatgptProxyPort: typeof value.chatgptProxyPort === 'number' ? value.chatgptProxyPort : undefined
+        chatgptProxyPort: typeof value.chatgptProxyPort === 'number' ? value.chatgptProxyPort : undefined,
+        pricePerImageUsd: typeof value.pricePerImageUsd === 'number' ? value.pricePerImageUsd : undefined
       }
     } catch (error) {
       if (isMissingFile(error)) return { mode: 'simulated' }
@@ -201,7 +252,7 @@ function loadElectron(): Promise<typeof import('electron')> {
 async function encryptWithSafeStorage(value: string): Promise<string> {
   const { safeStorage } = await loadElectron()
   if (!safeStorage.isEncryptionAvailable()) {
-    throw new Error('当前 Windows 环境无法使用系统加密存储，不能安全保存 API Key。')
+    throw new Error('Windows secure storage is unavailable.')
   }
   return safeStorage.encryptString(value).toString('base64')
 }
@@ -223,22 +274,35 @@ function normalizeMode(value: unknown): ImageProviderMode {
 function normalizePort(value: unknown): number {
   const port = typeof value === 'number' ? value : Number(value)
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error('ChatGPT 本地代理端口必须是 1-65535 之间的整数。')
+    throw new Error('端口必须在 1-65535 之间。')
   }
   return port
 }
 
-function normalizeBaseUrl(value: string): string {
+function normalizePrice(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === '') return undefined
+  const price = Number(value)
+  if (!Number.isFinite(price) || price < 0 || price > 10000) throw new Error('Price must be a number between 0 and 10000.')
+  return Math.round(price * 10000) / 10000
+}
+
+function normalizeEndpointUrl(value: string): string {
   let parsed: URL
   try {
     parsed = new URL(value.trim())
   } catch {
-    throw new Error('图像服务 Base URL 格式无效，请填写完整的 http:// 或 https:// 地址。')
+    throw new Error('Invalid image service endpoint URL.')
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('图像服务 Base URL 仅支持 http:// 或 https:// 地址。')
+    throw new Error('Endpoint URL must use http or https.')
   }
   return parsed.toString().replace(/\/$/, '')
+}
+
+function migrateLegacyBaseUrl(value: string | undefined): string | undefined {
+  if (!value) return undefined
+  const base = normalizeEndpointUrl(value)
+  return `${base}${DEFAULT_IMAGE_EDIT_PATH}`
 }
 
 function isDallE3(model: string): boolean {

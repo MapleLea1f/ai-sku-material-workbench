@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import type { BaselineImageRole } from '../shared/domain'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import sharp from 'sharp'
@@ -7,7 +8,9 @@ export interface MaterialReplacementRequest {
   renderCorrelationId: string
   sourceImagePath: string
   materialReferencePaths: string[]
+  productReferencePaths?: string[]
   prompt: string
+  sourceImageRole?: Exclude<BaselineImageRole, 'design'>
   outputPath: string
 }
 
@@ -19,12 +22,25 @@ export interface ProviderStatus {
   state: 'queued' | 'processing' | 'completed' | 'failed' | 'cancelled'
   outputPath?: string
   error?: string
+  usage?: ProviderUsage
+}
+
+export interface ProviderUsage {
+  provider?: string
+  model?: string
+  inputTokens?: number
+  outputTokens?: number
+  totalTokens?: number
+  raw?: Record<string, unknown>
+  costUsd?: number
+  costKind?: 'actual' | 'estimated'
 }
 
 export interface ImageGenerationProvider {
   submit(request: MaterialReplacementRequest): Promise<ProviderSubmission>
   getStatus(externalId: string): Promise<ProviderStatus>
   cancel(externalId: string): Promise<void>
+  supportsImageEdit(): boolean
 }
 
 interface SimulatedJob {
@@ -38,6 +54,10 @@ interface SimulatedJob {
  */
 export class SimulatedMaterialProvider implements ImageGenerationProvider {
   private readonly jobs = new Map<string, SimulatedJob>()
+
+  supportsImageEdit(): boolean {
+    return true
+  }
 
   async submit(request: MaterialReplacementRequest): Promise<ProviderSubmission> {
     const externalId = `mock-${randomUUID()}`
