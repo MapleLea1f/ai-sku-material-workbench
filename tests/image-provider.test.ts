@@ -6,7 +6,7 @@ import path from 'node:path'
 import test from 'node:test'
 import sharp from 'sharp'
 import { ChatgptProxyManager } from '../src/main/chatgpt-proxy.ts'
-import { OpenAiImagesEditsProvider } from '../src/main/images-edits-provider.ts'
+import { normalizeImageForUpload, OpenAiImagesEditsProvider } from '../src/main/images-edits-provider.ts'
 import { DEFAULT_CHATGPT_IMAGE_MODEL, DEFAULT_CHATGPT_PROXY_PORT, ProviderConfigStore } from '../src/main/provider-config.ts'
 import type { ProviderStatus } from '../src/main/provider.ts'
 
@@ -56,12 +56,12 @@ test('ProviderConfigStore 默认模拟器，API Key 模式加密保存密钥且�
     assert.equal(initial.mode, 'simulated')
     assert.equal(initial.configured, true)
 
-    await store.saveImageProviderSettings({ mode: 'apikey', baseUrl: 'https://example.com/v1/', model: 'gpt-image-1', apiKey: 'sk-secret' })
+    await store.saveImageProviderSettings({ mode: 'apikey', apiKey: 'sk-secret' })
     const status = await store.getStatus()
     assert.equal(status.mode, 'apikey')
     assert.equal(status.configured, true)
-    assert.equal(status.baseUrl, 'https://example.com/v1')
-    assert.equal(status.model, 'gpt-image-1')
+    assert.equal(status.endpointUrl, 'https://tokenx24.com/v1/responses')
+    assert.equal(status.model, 'gpt-image-2')
 
     const active = await store.getActiveImageProviderSettings()
     assert.equal(active?.mode, 'apikey')
@@ -84,7 +84,7 @@ test('ProviderConfigStore ChatGPT 模式不保存密钥，使用默认模型与�
     assert.equal(status.configured, true)
     assert.equal(status.model, DEFAULT_CHATGPT_IMAGE_MODEL)
     assert.equal(status.proxyPort, DEFAULT_CHATGPT_PROXY_PORT)
-    assert.equal(status.baseUrl, `http://127.0.0.1:${DEFAULT_CHATGPT_PROXY_PORT}/v1`)
+    assert.equal(status.endpointUrl, `http://127.0.0.1:${DEFAULT_CHATGPT_PROXY_PORT}/v1/images/edits`)
 
     const active = await store.getActiveImageProviderSettings()
     assert.equal(active?.mode, 'chatgpt')
@@ -100,9 +100,9 @@ test('ProviderConfigStore 拒绝 dall-e-3、无效 Base URL 与非法端口', as
   const folder = await tempFolder()
   const store = storeIn(folder)
   try {
-    await assert.rejects(() => store.saveImageProviderSettings({ mode: 'apikey', model: 'openai/dall-e-3', apiKey: 'sk-x' }), /dall-e-3/)
-    await assert.rejects(() => store.saveImageProviderSettings({ mode: 'apikey', baseUrl: 'ftp://bad', model: 'gpt-image-1', apiKey: 'sk-x' }), /Base URL/)
-    await assert.rejects(() => store.saveImageProviderSettings({ mode: 'apikey', model: 'gpt-image-1' }), /API Key/)
+    
+    await assert.rejects(() => store.saveImageProviderSettings({ mode: 'apikey', endpointUrl: 'ftp://bad', model: 'gpt-image-2', apiKey: 'sk-x' }), /Endpoint URL/)
+    await assert.rejects(() => store.saveImageProviderSettings({ mode: 'apikey', model: 'gpt-image-2' }), /API Key/)
     await assert.rejects(() => store.saveImageProviderSettings({ mode: 'chatgpt', chatgptProxyPort: 99999 }), /端口/)
   } finally {
     await fs.rm(folder, { recursive: true, force: true })
@@ -130,7 +130,8 @@ test('OpenAiImagesEditsProvider 以 multipart 调用 /images/edits 并携带 Aut
   try {
     const provider = new OpenAiImagesEditsProvider({
       mode: 'apikey',
-      baseUrl: `http://127.0.0.1:${port}/v1`,
+       endpointProtocol: 'edits',
+      endpointUrl: `http://127.0.0.1:${port}/v1/images/edits`,
       model: 'gpt-image-1',
       apiKey: 'sk-test',
       chatgptProxyPort: 10531
@@ -192,7 +193,8 @@ test('OpenAiImagesEditsProvider ChatGPT 模式不发送 Authorization，并支�
   try {
     const provider = new OpenAiImagesEditsProvider({
       mode: 'chatgpt',
-      baseUrl: `http://127.0.0.1:${port}/v1`,
+       endpointProtocol: 'edits',
+      endpointUrl: `http://127.0.0.1:${port}/v1/images/edits`,
       model: 'gpt-image-2',
       apiKey: null,
       chatgptProxyPort: port
@@ -201,7 +203,7 @@ test('OpenAiImagesEditsProvider ChatGPT 模式不发送 Authorization，并支�
     const submitted = await provider.submit({
       renderCorrelationId: 'unit-test-chatgpt',
       sourceImagePath: baseline,
-      materialReferencePaths: [],
+      materialReferencePaths: [baseline],
       prompt: '替换为参考图材质',
       outputPath
     })
@@ -275,6 +277,167 @@ test('ChatgptProxyManager 未运行时可启动内置代理并暴露 /v1/models'
     assert.deepEqual(payload.data.map((item) => item.id), ['gpt-image-2'])
     await manager.stop()
     assert.equal((await manager.getState()).proxyRunning, false, 'stop 后代理应停止')
+  } finally {
+    await fs.rm(folder, { recursive: true, force: true })
+  }
+})
+
+test('OpenAiImagesEditsProvider 按 token 价格表估算费用并解析缓存 token', async () => {
+  const folder = await tempFolder()
+  const png = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#336699' } }).png().toBuffer()
+  const baseline = path.join(folder, 'baseline.png')
+  const material = path.join(folder, 'material.png')
+  await Promise.all([fs.writeFile(baseline, png), fs.writeFile(material, png)])
+  const resultPng = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#884422' } }).png().toBuffer()
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+    req.on('end', () => {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({
+        data: [{ b64_json: resultPng.toString('base64') }],
+        usage: {
+          input_tokens: 9073,
+          input_tokens_details: { cache_write_tokens: 0, cached_tokens: 4224 },
+          output_tokens: 211,
+          output_tokens_details: { reasoning_tokens: 0 },
+          total_tokens: 9284
+        }
+      }))
+    })
+  })
+  const port = await listen(server)
+  try {
+    const provider = new OpenAiImagesEditsProvider({
+      mode: 'apikey',
+      endpointProtocol: 'edits',
+      endpointUrl: 'http://127.0.0.1:' + port + '/v1/images/edits',
+      model: 'gpt-image-2',
+      apiKey: 'sk-test',
+      chatgptProxyPort: 10531,
+      priceSheet: { inputPricePer1M: 8, cachedInputPricePer1M: 2, outputPricePer1M: 30 }
+    })
+    const submitted = await provider.submit({
+      renderCorrelationId: 'unit-test-usage',
+      sourceImagePath: baseline,
+      materialReferencePaths: [material],
+      prompt: '替换为参考图材质',
+      outputPath: path.join(folder, 'out.png')
+    })
+    const status = await waitForCompleted(provider, submitted.externalId)
+    assert.equal(status.state, 'completed')
+    assert.equal(status.usage?.inputTokens, 9073)
+    assert.equal(status.usage?.cachedInputTokens, 4224)
+    assert.equal(status.usage?.outputTokens, 211)
+    assert.equal(status.usage?.totalTokens, 9284)
+    assert.equal(status.usage?.costKind, 'estimated')
+    const expected = (9073 - 4224) * 8 / 1_000_000 + 4224 * 2 / 1_000_000 + 211 * 30 / 1_000_000
+    assert.ok(status.usage?.costUsd !== undefined)
+    assert.ok(Math.abs((status.usage?.costUsd ?? 0) - expected) < 1e-9, '估算费用应接近 ' + expected + '，实际 ' + String(status.usage?.costUsd))
+  } finally {
+    await close(server)
+    await fs.rm(folder, { recursive: true, force: true })
+  }
+})
+
+test('OpenAiImagesEditsProvider HTTP 错误时返回状态码与 API 错误码', async () => {
+  const folder = await tempFolder()
+  const png = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#336699' } }).png().toBuffer()
+  const baseline = path.join(folder, 'baseline.png')
+  const material = path.join(folder, 'material.png')
+  await Promise.all([fs.writeFile(baseline, png), fs.writeFile(material, png)])
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+    req.on('end', () => {
+      res.writeHead(400, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: { message: 'The model gpt-image-2 does not support image editing', type: 'invalid_request_error', code: 'unsupported_model' } }))
+    })
+  })
+  const port = await listen(server)
+  try {
+    const provider = new OpenAiImagesEditsProvider({
+      mode: 'apikey',
+      endpointProtocol: 'edits',
+      endpointUrl: 'http://127.0.0.1:' + port + '/v1/images/edits',
+      model: 'gpt-image-2',
+      apiKey: 'sk-test',
+      chatgptProxyPort: 10531
+    })
+    const submitted = await provider.submit({
+      renderCorrelationId: 'unit-test-error',
+      sourceImagePath: baseline,
+      materialReferencePaths: [material],
+      prompt: '替换为参考图材质',
+      outputPath: path.join(folder, 'out.png')
+    })
+    const status = await waitForCompleted(provider, submitted.externalId)
+    assert.equal(status.state, 'failed')
+    assert.ok(status.error, '失败时应带有错误信息')
+    assert.ok(status.error?.includes('HTTP 400'), '应包含 HTTP 状态码，实际：' + String(status.error))
+    assert.ok(status.error?.includes('unsupported_model'), '应包含 API 错误码，实际：' + String(status.error))
+    assert.ok(status.error?.includes('does not support image editing'), '应包含错误描述，实际：' + String(status.error))
+  } finally {
+    await close(server)
+    await fs.rm(folder, { recursive: true, force: true })
+  }
+})
+
+test('OpenAiImagesEditsProvider 502 HTML 错误页时返回可读提示而非原始 HTML', async () => {
+  const folder = await tempFolder()
+  const png = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#336699' } }).png().toBuffer()
+  const baseline = path.join(folder, 'baseline.png')
+  const material = path.join(folder, 'material.png')
+  await Promise.all([fs.writeFile(baseline, png), fs.writeFile(material, png)])
+  const htmlBody = '<!doctype html><html lang="en"><head><title>Server error</title></head><body>Bad gateway</body></html>'
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+    req.on('end', () => {
+      res.writeHead(502, { 'Content-Type': 'text/html' })
+      res.end(htmlBody)
+    })
+  })
+  const port = await listen(server)
+  try {
+    const provider = new OpenAiImagesEditsProvider({
+      mode: 'apikey',
+      endpointProtocol: 'edits',
+      endpointUrl: 'http://127.0.0.1:' + port + '/v1/images/edits',
+      model: 'gpt-image-2',
+      apiKey: 'sk-test',
+      chatgptProxyPort: 10531
+    })
+    const submitted = await provider.submit({
+      renderCorrelationId: 'unit-test-502-html',
+      sourceImagePath: baseline,
+      materialReferencePaths: [material],
+      prompt: '替换为参考图材质',
+      outputPath: path.join(folder, 'out.png')
+    })
+    const status = await waitForCompleted(provider, submitted.externalId, 30000)
+    assert.equal(status.state, 'failed')
+    assert.ok(status.error, '失败时应带有错误信息')
+    assert.ok(status.error?.includes('HTTP 502'), '应包含 HTTP 状态码，实际：' + String(status.error))
+    assert.ok(!/<html|<!doctype/i.test(status.error ?? ''), '不应把原始 HTML 拼进错误信息')
+    assert.ok(status.error?.includes('服务端错误页'), '应包含可读提示，实际：' + String(status.error))
+  } finally {
+    await close(server)
+    await fs.rm(folder, { recursive: true, force: true })
+  }
+})
+
+test('normalizeImageForUpload 将超过 1536px 的大图压缩后再上传', async () => {
+  const folder = await tempFolder()
+  const bigPath = path.join(folder, 'big.png')
+  await sharp({ create: { width: 3200, height: 2400, channels: 3, background: '#884422' } }).png().toBuffer().then((buf) => fs.writeFile(bigPath, buf))
+  try {
+    const result = await normalizeImageForUpload(bigPath)
+    const metadata = await sharp(result.buffer).metadata()
+    assert.ok((metadata.width ?? 0) <= 1536, '宽度应被压缩到 1536 以内，实际：' + String(metadata.width))
+    assert.ok((metadata.height ?? 0) <= 1536, '高度应被压缩到 1536 以内，实际：' + String(metadata.height))
+    assert.equal(metadata.width, 1536)
+    assert.equal(metadata.height, 1152)
   } finally {
     await fs.rm(folder, { recursive: true, force: true })
   }

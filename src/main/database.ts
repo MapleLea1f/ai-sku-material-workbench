@@ -11,7 +11,9 @@ import type {
   RenderStatus,
   RenderVersion,
   ManagedOutput,
-  TaskStatus
+  ProviderUsage,
+  TaskStatus,
+  UsageSummary
 } from '../shared/domain'
 
 export interface AssetRecord extends Asset {}
@@ -96,7 +98,8 @@ export class WorkbenchDatabase {
         type TEXT NOT NULL CHECK(type IN ('baseline', 'material')),
         name TEXT NOT NULL,
         code TEXT,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        deleted_at TEXT
       );
       CREATE TABLE IF NOT EXISTS group_assets (
         group_id TEXT NOT NULL REFERENCES asset_groups(id) ON DELETE CASCADE,
@@ -160,6 +163,10 @@ export class WorkbenchDatabase {
       CREATE INDEX IF NOT EXISTS idx_assets_kind ON assets(kind);
       CREATE INDEX IF NOT EXISTS idx_render_versions_item ON render_versions(render_item_id, version_number DESC);
     `)
+    const groupColumns = this.db.prepare('PRAGMA table_info(asset_groups)').all() as Array<{ name: string }>
+    if (!groupColumns.some((column) => column.name === 'deleted_at')) {
+      this.db.exec('ALTER TABLE asset_groups ADD COLUMN deleted_at TEXT')
+    }
     const columns = this.db.prepare('PRAGMA table_info(render_versions)').all() as Array<{ name: string }>
     if (!columns.some((column) => column.name === 'final_output_path')) {
       this.db.exec('ALTER TABLE render_versions ADD COLUMN final_output_path TEXT')
@@ -212,14 +219,21 @@ export class WorkbenchDatabase {
       COUNT(ga.asset_version_id) as assetCount,
       (SELECT a.id FROM group_assets cga JOIN asset_versions av ON av.id = cga.asset_version_id JOIN assets a ON a.id = av.asset_id WHERE cga.group_id = g.id ORDER BY cga.position LIMIT 1) as coverAssetId
       FROM asset_groups g LEFT JOIN group_assets ga ON ga.group_id = g.id
-      WHERE g.type = ? GROUP BY g.id ORDER BY g.created_at DESC`).all(type) as AssetGroup[]
+      WHERE g.type = ? AND g.deleted_at IS NULL GROUP BY g.id ORDER BY g.created_at DESC`).all(type) as AssetGroup[]
+  }
+
+  getGroupIncludingDeleted(groupId: string): AssetGroup | null {
+    return (this.db.prepare(`SELECT g.id,g.type,g.name,g.code,g.created_at as createdAt,
+      COUNT(ga.asset_version_id) as assetCount,
+      (SELECT a.id FROM group_assets cga JOIN asset_versions av ON av.id = cga.asset_version_id JOIN assets a ON a.id = av.asset_id WHERE cga.group_id = g.id ORDER BY cga.position LIMIT 1) as coverAssetId
+      FROM asset_groups g LEFT JOIN group_assets ga ON ga.group_id = g.id WHERE g.id = ? GROUP BY g.id`).get(groupId) as AssetGroup | undefined) ?? null
   }
 
   getGroup(groupId: string): AssetGroup | null {
     return (this.db.prepare(`SELECT g.id,g.type,g.name,g.code,g.created_at as createdAt,
       COUNT(ga.asset_version_id) as assetCount,
       (SELECT a.id FROM group_assets cga JOIN asset_versions av ON av.id = cga.asset_version_id JOIN assets a ON a.id = av.asset_id WHERE cga.group_id = g.id ORDER BY cga.position LIMIT 1) as coverAssetId
-      FROM asset_groups g LEFT JOIN group_assets ga ON ga.group_id = g.id WHERE g.id = ? GROUP BY g.id`).get(groupId) as AssetGroup | undefined) ?? null
+      FROM asset_groups g LEFT JOIN group_assets ga ON ga.group_id = g.id WHERE g.id = ? AND g.deleted_at IS NULL GROUP BY g.id`).get(groupId) as AssetGroup | undefined) ?? null
   }
 
   updateGroup(groupId: string, patch: { name?: string; code?: string }): void {
@@ -252,7 +266,7 @@ export class WorkbenchDatabase {
     return (this.db.prepare(`SELECT g.id,g.type,g.name,g.code,g.created_at as createdAt,COUNT(ga.asset_version_id) as assetCount,
       (SELECT a.id FROM group_assets cga JOIN asset_versions av ON av.id = cga.asset_version_id JOIN assets a ON a.id = av.asset_id WHERE cga.group_id = g.id ORDER BY cga.position LIMIT 1) as coverAssetId
       FROM asset_groups g LEFT JOIN group_assets ga ON ga.group_id = g.id
-      WHERE g.type = ? AND g.name = ? GROUP BY g.id ORDER BY g.created_at DESC LIMIT 1`).get(type, name) as AssetGroup | undefined) ?? null
+      WHERE g.type = ? AND g.name = ? AND g.deleted_at IS NULL GROUP BY g.id ORDER BY g.created_at DESC LIMIT 1`).get(type, name) as AssetGroup | undefined) ?? null
   }
 
   getGroupVersionIds(groupId: string): string[] {
@@ -282,11 +296,11 @@ export class WorkbenchDatabase {
   }
 
   removeGroup(groupId: string): void {
-    const transaction = this.db.transaction(() => {
-      this.db.prepare('DELETE FROM group_assets WHERE group_id = ?').run(groupId)
-      this.db.prepare('DELETE FROM asset_groups WHERE id = ?').run(groupId)
-    })
-    transaction()
+    this.db.prepare('UPDATE asset_groups SET deleted_at = ? WHERE id = ?').run(now(), groupId)
+  }
+
+  detachGroupAssets(groupId: string): void {
+    this.db.prepare('DELETE FROM group_assets WHERE group_id = ?').run(groupId)
   }
 
   isAssetVersionGrouped(versionId: string): boolean {
@@ -326,6 +340,17 @@ export class WorkbenchDatabase {
 
   listTasks(): TaskRow[] {
     return this.db.prepare(`SELECT id,name,baseline_group_id as baselineGroupId,prompt_extra as promptExtra,status,created_at as createdAt FROM tasks ORDER BY created_at DESC`).all() as TaskRow[]
+  }
+
+  deleteTask(taskId: string): void {
+    const task = this.getTask(taskId)
+    if (!task) throw new Error('任务不存在')
+    if (task.status === 'queued' || task.status === 'processing') throw new Error('任务正在生成，完成或失败后才能清理')
+    const transaction = this.db.transaction(() => {
+      this.db.prepare('DELETE FROM exports WHERE task_id = ?').run(taskId)
+      this.db.prepare('DELETE FROM tasks WHERE id = ?').run(taskId)
+    })
+    transaction()
   }
 
   listTaskMaterialGroups(taskId: string): MaterialGroup[] {
@@ -485,6 +510,44 @@ export class WorkbenchDatabase {
       AND rv.version_number = (SELECT MAX(v2.version_number) FROM render_versions v2 WHERE v2.render_item_id = rv.render_item_id AND v2.status = 'approved')
       ${filter}
       ORDER BY rv.created_at DESC`).all(...uniqueIds) as ManagedOutput[]
+  }
+
+  usageSummary(): UsageSummary {
+    const rows = this.db.prepare(`SELECT usage_json FROM render_versions WHERE usage_json IS NOT NULL AND usage_json != ''`).all() as Array<{ usage_json: string }>
+    let renderCount = 0
+    let totalInputTokens = 0
+    let totalOutputTokens = 0
+    let totalTokens = 0
+    let totalCostUsd = 0
+    let actualCount = 0
+    let estimatedCount = 0
+    for (const row of rows) {
+      let usage: ProviderUsage | null = null
+      try {
+        usage = JSON.parse(row.usage_json) as ProviderUsage
+      } catch {
+        continue
+      }
+      renderCount += 1
+      totalInputTokens += usage.inputTokens ?? 0
+      totalOutputTokens += usage.outputTokens ?? 0
+      totalTokens += usage.totalTokens ?? (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0)
+      if (typeof usage.costUsd === 'number' && Number.isFinite(usage.costUsd)) {
+        totalCostUsd += usage.costUsd
+        if (usage.costKind === 'actual') actualCount += 1
+        else estimatedCount += 1
+      }
+    }
+    const costKind: UsageSummary['costKind'] = actualCount > 0 && estimatedCount > 0 ? 'mixed' : actualCount > 0 ? 'actual' : estimatedCount > 0 ? 'estimated' : null
+    const hasCost = actualCount > 0 || estimatedCount > 0
+    return {
+      renderCount,
+      totalInputTokens,
+      totalOutputTokens,
+      totalTokens,
+      totalCostUsd: hasCost ? Math.round(totalCostUsd * 1_000_000) / 1_000_000 : null,
+      costKind
+    }
   }
 
   insertExport(id: string, taskId: string, materialGroupId: string, outputPath: string): void {

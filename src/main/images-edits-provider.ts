@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
+import sharp from 'sharp'
 // SCENE_MATERIAL_PROMPT is defined locally to avoid ESM resolution issues
 // with the test runner. Keep in sync with src/shared/domain.ts.
 const SCENE_MATERIAL_PROMPT = `当前任务是场景图换色，需要编辑的是场景图本身，不是单品设计稿。输入图片顺序：第 1 张是需要编辑的场景图，第 2 张是目标膜色参考图，第 3 张及以后是产品外观参考图（产品立面图、细节图等）。请先仔细对照产品外观参考图中产品的轮廓、结构、把手、比例和关键特征，在场景图中定位同一个目标产品；只替换该目标产品指定表面的颜色和纹理。场景中的其他产品、家具、墙面、地面、灯光、装饰、文字、标签和 Logo 必须保持不变，不得把整个场景或其他物品一起换色，也不得改变目标产品的位置、角度和比例。`
+import type { TokenPriceSheet } from '../shared/domain'
 import type { ImageGenerationProvider, MaterialReplacementRequest, ProviderStatus, ProviderSubmission, ProviderUsage } from './provider'
 import type { ActiveImageProviderSettings } from './provider-config'
 
@@ -19,9 +21,14 @@ interface ImagesEditResult {
   error?: { message?: string; code?: string; type?: string }
 }
 
-const MAX_ATTEMPTS = 3
+const MAX_ATTEMPTS = 4
+const MAX_UPLOAD_DIMENSION = 1536
 const REQUEST_TIMEOUT_MS = 150_000
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+
+// Local copy avoids ESM resolution issues with the Node test runner.
+// Keep in sync with DEFAULT_GPT_IMAGE_2_PRICE_SHEET in src/main/provider-config.ts.
+const DEFAULT_PRICE_SHEET: TokenPriceSheet = { inputPricePer1M: 8, cachedInputPricePer1M: 2, outputPricePer1M: 30 }
 
 /**
  * OpenAI-compatible image editing adapter. Material replacement is restricted to
@@ -33,7 +40,7 @@ export class OpenAiImagesEditsProvider implements ImageGenerationProvider {
   private readonly settings: ActiveImageProviderSettings
 
   constructor(settings: ActiveImageProviderSettings) {
-    this.settings = settings
+    this.settings = { ...settings, priceSheet: settings.priceSheet ?? DEFAULT_PRICE_SHEET }
   }
 
   supportsImageEdit(): boolean {
@@ -85,7 +92,7 @@ export class OpenAiImagesEditsProvider implements ImageGenerationProvider {
         const response = await fetch(this.settings.endpointUrl, { method: 'POST', headers, body, signal: controller.signal })
         const payloadText = await response.text()
         if (!response.ok) {
-          lastError = new Error(`图像服务返回 HTTP ${response.status}：${compactMessage(payloadText)}`)
+          lastError = new Error(extractErrorDetail(payloadText, response.status))
           if (isRetryableStatus(response.status) && attempt < MAX_ATTEMPTS - 1) {
             await delay(retryDelay(response, attempt))
             continue
@@ -98,7 +105,7 @@ export class OpenAiImagesEditsProvider implements ImageGenerationProvider {
         } catch {
           throw new Error('图像服务返回的不是可识别的 JSON 图片结果。')
         }
-        const usage = parseUsage(payload.usage, this.settings.model, this.settings.pricePerImageUsd)
+        const usage = parseUsage(payload.usage, this.settings.model, this.settings.priceSheet)
         const result = payload.data?.[0]
         if (result?.b64_json) return { image: decodeImage(result.b64_json), usage }
         if (result?.url) return { image: await downloadResult(result.url, controller.signal), usage }
@@ -162,9 +169,8 @@ async function buildRequest(settings: ActiveImageProviderSettings, request: Mate
   if (settings.endpointProtocol === 'responses') {
     const content: Array<Record<string, unknown>> = []
     for (const { filePath } of imageEntries) {
-      const bytes = await fs.readFile(filePath)
-      const mime = await detectImageMime(filePath)
-      content.push({ type: 'input_image', image_url: `data:${mime};base64,${bytes.toString('base64')}`, detail: 'high' })
+      const { buffer, mime } = await normalizeImageForUpload(filePath)
+      content.push({ type: 'input_image', image_url: `data:${mime};base64,${buffer.toString('base64')}`, detail: 'high' })
     }
     content.push({ type: 'input_text', text: prompt })
     return {
@@ -185,18 +191,37 @@ async function buildRequest(settings: ActiveImageProviderSettings, request: Mate
     form.set('quality', 'high')
   }
   for (const { filePath, role } of imageEntries) {
-    const bytes = await fs.readFile(filePath)
-    form.append('image[]', new Blob([bytes], { type: await detectImageMime(filePath) }), `${role}${path.extname(filePath)}`)
+    const { buffer, mime } = await normalizeImageForUpload(filePath)
+    const extension = mime === 'image/jpeg' ? '.jpg' : mime === 'image/webp' ? '.webp' : '.png'
+    form.append('image[]', new Blob([new Uint8Array(buffer)], { type: mime }), `${role}${extension}`)
   }
   return { headers, body: form }
 }
 
-function parseUsage(value: Record<string, unknown> | undefined, model: string, pricePerImageUsd: number | null): ProviderUsage {
+function parseUsage(value: Record<string, unknown> | undefined, model: string, priceSheet: TokenPriceSheet): ProviderUsage {
   const inputTokens = numberValue(value, ['input_tokens', 'prompt_tokens', 'inputTokens'])
   const outputTokens = numberValue(value, ['output_tokens', 'completion_tokens', 'outputTokens'])
+  const details = asRecord(value?.input_tokens_details)
+  const cachedInputTokens = numberValue(details, ['cached_tokens']) ?? numberValue(value, ['cached_tokens'])
   const totalTokens = numberValue(value, ['total_tokens', 'totalTokens']) ?? (inputTokens !== undefined && outputTokens !== undefined ? inputTokens + outputTokens : undefined)
   const reportedCost = numberValue(value, ['cost_usd', 'costUsd', 'cost'])
-  return { provider: 'openai-compatible', model, inputTokens, outputTokens, totalTokens, raw: value, ...(reportedCost !== undefined ? { costUsd: reportedCost, costKind: 'actual' as const } : pricePerImageUsd !== null ? { costUsd: pricePerImageUsd, costKind: 'estimated' as const } : {}) }
+  const base: ProviderUsage = { provider: 'openai-compatible', model, inputTokens, outputTokens, cachedInputTokens, totalTokens, raw: value }
+  if (reportedCost !== undefined) return { ...base, costUsd: reportedCost, costKind: 'actual' }
+  const estimatedCost = estimateCostUsd(inputTokens, cachedInputTokens, outputTokens, priceSheet)
+  if (estimatedCost !== null) return { ...base, costUsd: estimatedCost, costKind: 'estimated' }
+  return base
+}
+
+function estimateCostUsd(inputTokens: number | undefined, cachedInputTokens: number | undefined, outputTokens: number | undefined, priceSheet: TokenPriceSheet): number | null {
+  if (inputTokens === undefined && outputTokens === undefined) return null
+  const cached = Math.min(cachedInputTokens ?? 0, inputTokens ?? 0)
+  const uncached = Math.max((inputTokens ?? 0) - cached, 0)
+  const cost = (uncached * priceSheet.inputPricePer1M + cached * priceSheet.cachedInputPricePer1M + (outputTokens ?? 0) * priceSheet.outputPricePer1M) / 1_000_000
+  return Math.round(cost * 1_000_000) / 1_000_000
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null ? value as Record<string, unknown> : undefined
 }
 
 function numberValue(value: Record<string, unknown> | undefined, keys: string[]): number | undefined {
@@ -249,10 +274,56 @@ function extensionMime(filePath: string): string {
   }
 }
 
+/**
+ * Normalizes input images before upload: caps the longest side at
+ * MAX_UPLOAD_DIMENSION and re-encodes exotic formats, so requests stay small
+ * and avoid gateway/upstream timeouts that surface as HTTP 502/504.
+ */
+export async function normalizeImageForUpload(filePath: string): Promise<{ buffer: Buffer; mime: string }> {
+  try {
+    const metadata = await sharp(filePath).metadata()
+    const longest = Math.max(metadata.width ?? 0, metadata.height ?? 0)
+    const format = metadata.format
+    if (longest <= MAX_UPLOAD_DIMENSION && (format === 'png' || format === 'jpeg' || format === 'webp')) {
+      return { buffer: await fs.readFile(filePath), mime: format === 'jpeg' ? 'image/jpeg' : format === 'webp' ? 'image/webp' : 'image/png' }
+    }
+    let pipeline = sharp(filePath)
+    if (longest > MAX_UPLOAD_DIMENSION) {
+      pipeline = pipeline.resize({ width: MAX_UPLOAD_DIMENSION, height: MAX_UPLOAD_DIMENSION, fit: 'inside', withoutEnlargement: true })
+    }
+    if (format === 'jpeg') return { buffer: await pipeline.jpeg({ quality: 90 }).toBuffer(), mime: 'image/jpeg' }
+    if (format === 'webp') return { buffer: await pipeline.webp().toBuffer(), mime: 'image/webp' }
+    return { buffer: await pipeline.png().toBuffer(), mime: 'image/png' }
+  } catch {
+    return { buffer: await fs.readFile(filePath), mime: await detectImageMime(filePath) }
+  }
+}
+
 function decodeImage(value: string): Buffer {
   const output = Buffer.from(value.startsWith('data:') ? value.slice(value.indexOf(',') + 1) : value, 'base64')
   if (output.length < 64) throw new Error('图像服务返回的图片数据无效。')
   return output
+}
+
+function extractErrorDetail(payloadText: string, status: number): string {
+  let code: string | null = null
+  let message: string | null = null
+  try {
+    const parsed = JSON.parse(payloadText) as { error?: { code?: string; type?: string; message?: string }; code?: string; message?: string }
+    code = parsed?.error?.code ?? parsed?.error?.type ?? parsed?.code ?? null
+    message = parsed?.error?.message ?? parsed?.message ?? null
+  } catch {
+    // Non-JSON body falls back to raw text below.
+  }
+  if (/<!doctype html|<html/i.test(payloadText.slice(0, 512))) {
+    const hint = status === 502 || status === 503 || status === 504
+      ? '服务端返回了网页错误页，通常是网关上游繁忙、超时或请求体过大。请稍后重试，或减小图片尺寸后再生成。'
+      : '服务端返回了网页错误页，请稍后重试或检查接口地址是否正确。'
+    return `图像服务返回 HTTP ${status}（服务端错误页）：${hint}`
+  }
+  const codePart = typeof code === 'string' && code.length > 0 ? `（${code}）` : ''
+  const messagePart = typeof message === 'string' && message.length > 0 ? compactMessage(message) : compactMessage(payloadText)
+  return `图像服务返回 HTTP ${status}${codePart}：${messagePart}`
 }
 
 function compactMessage(value: string): string {
@@ -260,8 +331,14 @@ function compactMessage(value: string): string {
 }
 
 function extractUpstreamError(payload: ImagesEditResult): string | null {
+  const code = payload.error?.code ?? payload.error?.type
   const message = payload.error?.message
-  if (typeof message === 'string' && message.length > 0) return `图像服务返回异常：${message}`
+  if (typeof message === 'string' && message.length > 0) {
+    return `图像服务返回异常${code ? `（${code}）` : ''}：${message}`
+  }
+  if (typeof code === 'string' && code.length > 0) {
+    return `图像服务返回异常（${code}），未提供详细说明。`
+  }
   const responseImage = payload.output?.find((item) => item.type === 'image_generation_call')
   if (responseImage?.action && responseImage.action !== 'edit') return `Responses 图像动作不是 edit，而是 ${responseImage.action}。`
   return null
@@ -273,7 +350,11 @@ function isRetryableStatus(status: number): boolean {
 
 function retryDelay(response: Response, attempt: number): number {
   const retryAfter = Number(response.headers.get('retry-after'))
-  if (Number.isFinite(retryAfter) && retryAfter > 0) return Math.min(retryAfter * 1_000, 15_000)
+  if (Number.isFinite(retryAfter) && retryAfter > 0) return Math.min(retryAfter * 1_000, 30_000)
+  if (response.status === 502 || response.status === 503 || response.status === 504) {
+    return Math.min(30_000, 3_000 * 2 ** attempt)
+  }
+  if (response.status === 429) return Math.min(30_000, 5_000 + 2_000 * attempt)
   return 1_000 * (attempt + 1)
 }
 

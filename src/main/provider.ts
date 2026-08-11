@@ -30,6 +30,7 @@ export interface ProviderUsage {
   model?: string
   inputTokens?: number
   outputTokens?: number
+  cachedInputTokens?: number
   totalTokens?: number
   raw?: Record<string, unknown>
   costUsd?: number

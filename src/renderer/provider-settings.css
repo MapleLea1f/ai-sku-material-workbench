@@ -5,6 +5,8 @@
 .provider-form input, .provider-form select { min-width: 0; padding: 9px 10px; border: 1px solid #cfddea; border-radius: 7px; background: #fff; color: #26374f; font-size: 12px; outline: none; }
 .provider-form input:focus, .provider-form select:focus { border-color: #75b9ef; box-shadow: 0 0 0 3px #e9f5ff; }
 .provider-key, .provider-actions { grid-column: span 2; }
+.field-label { grid-column: span 2; color: #60758e; font-size: 11px; font-weight: 700; }
+.price-sheet-grid { grid-column: span 2; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .provider-chatgpt { grid-column: span 2; display: grid; gap: 8px; align-content: start; }
 .provider-actions { display: flex; gap: 8px; padding-top: 2px; }
 .provider-security-note { color: #66809a !important; font-size: 11px !important; }

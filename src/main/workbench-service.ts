@@ -23,6 +23,7 @@ import type {
   TaskDetail,
   TaskSnapshot,
   TaskSummary,
+  UsageSummary,
   WorkspaceSummary
 } from '../shared/domain'
 import { classifyBaselineImage, composePrompt, membraneCodeFrom, parseProductCode, replaceMembraneCode } from '../shared/domain'
@@ -287,8 +288,9 @@ export class WorkbenchService {
     const db = this.requireDb()
     const group = db.getGroup(groupId)
     if (!group) throw new Error('素材组不存在')
-    if (db.isGroupReferenced(groupId)) throw new Error('该素材已用于任务，无法删除；请保留任务追溯记录')
-    const assets = db.listGroupAssets(groupId)
+    const referenced = db.isGroupReferenced(groupId)
+    const assets = referenced ? [] : db.listGroupAssets(groupId)
+    if (!referenced) db.detachGroupAssets(groupId)
     db.removeGroup(groupId)
     for (const asset of assets) {
       if (db.isAssetVersionGrouped(asset.versionId) || db.isAssetReferenced(asset.id)) continue
@@ -386,7 +388,7 @@ export class WorkbenchService {
     }
     const targetMembranes = validMaterials.map((group) => resolveTargetMembraneCode(group, db.listGroupAssets(group.id)))
     if (targetMembranes.some((code) => !code)) {
-      throw new Error('目标膜色组缺少膜色编码，请在素材库中编辑“标记 / 编码”为 FZxx 格式后再创建任务。')
+      throw new Error('目标膜色组缺少膜色编码，请在素材库中编辑“标记 / 编码”后再创建任务。')
     }
     const id = makeId()
     const materialLabels = validMaterials.map((group, index) => `${targetMembranes[index]} ${group.name}`)
@@ -395,6 +397,16 @@ export class WorkbenchService {
     const taskName = input.name.trim() ? `${input.name.trim()}｜${baseline.name}｜${materialSummary}` : generatedName
     db.createTask({ id, name: taskName, baselineGroupId: input.baselineGroupId, promptExtra: input.promptExtra, materialGroupIds: input.materialGroupIds })
     return id
+  }
+
+  async deleteTask(taskId: string): Promise<void> {
+    const db = this.requireDb()
+    const task = db.getTask(taskId)
+    if (!task) throw new Error('任务不存在')
+    if (task.status === 'queued' || task.status === 'processing') throw new Error('任务正在生成，完成或失败后才能清理')
+    this.pending.delete(taskId)
+    db.deleteTask(taskId)
+    await fs.rm(path.join(this.requireWorkspace(), 'tasks', this.taskFolderName(task)), { recursive: true, force: true })
   }
 
   listTasks(): TaskSummary[] {
@@ -595,6 +607,10 @@ export class WorkbenchService {
 
   listManagedOutputs(): ManagedOutput[] {
     return this.requireDb().listManagedOutputs()
+  }
+
+  getUsageSummary(): UsageSummary {
+    return this.requireDb().usageSummary()
   }
 
   async exportManagedOutputs(versionIds: string[]): Promise<BatchExportResult> {
@@ -832,7 +848,7 @@ export class WorkbenchService {
   private toRenderDetail(item: RenderRecord): RenderItemDetail {
     const db = this.requireDb()
     const baselineAsset = db.getAsset(item.baselineAssetId)
-    const materialGroup = db.getGroup(item.materialGroupId)
+    const materialGroup = db.getGroupIncludingDeleted(item.materialGroupId)
     if (!baselineAsset || !materialGroup || materialGroup.type !== 'material') throw new Error('渲染引用的资产不存在')
     const versions: RenderVersion[] = db.listRenderVersions(item.id).map((version) => ({
       id: version.id,

@@ -14,6 +14,14 @@ export interface ProductCodeParts {
 
 const PRODUCT_CODE_PATTERN = /[A-Za-z0-9]+(?:-[A-Za-z0-9]+){0,2}/g
 
+function isLikelyMembraneCode(value: string): boolean {
+  return /^[A-Z][A-Z0-9]{1,}$/.test(value) && /\d/.test(value)
+}
+
+function isStandaloneMembraneCode(value: string): boolean {
+  return /^[A-Z][A-Z0-9]{1,}$/.test(value)
+}
+
 export function parseProductCode(value: string): ProductCodeParts | null {
   const candidates = value.toUpperCase().match(PRODUCT_CODE_PATTERN) ?? []
   const validCandidates = candidates.filter((item) => /\d/.test(item.split('-')[0]))
@@ -24,7 +32,7 @@ export function parseProductCode(value: string): ProductCodeParts | null {
   if (segments.length === 3) {
     return { moldCode: segments[0], processCode: segments[1] || null, membraneCode: segments[2] || null, rawCode: candidate }
   }
-  if (segments.length === 2 && /^FZ[A-Z0-9]+$/.test(segments[1])) {
+  if (segments.length === 2 && isLikelyMembraneCode(segments[1])) {
     return { moldCode: segments[0], processCode: null, membraneCode: segments[1], rawCode: candidate }
   }
   return { moldCode: segments[0], processCode: segments[1] || null, membraneCode: null, rawCode: candidate }
@@ -39,7 +47,7 @@ export function membraneCodeFrom(value: string | null | undefined): string | nul
   const parsed = parseProductCode(value)
   if (parsed?.membraneCode) return parsed.membraneCode
   const normalized = value.trim().toUpperCase()
-  return /^FZ[A-Z0-9]+$/.test(normalized) ? normalized : null
+  return isStandaloneMembraneCode(normalized) ? normalized : null
 }
 
 export function replaceMembraneCode(sourceCode: string, targetMembraneCode: string): string {
@@ -119,9 +127,25 @@ export interface ProviderUsage {
   model?: string
   inputTokens?: number
   outputTokens?: number
+  cachedInputTokens?: number
   totalTokens?: number
   costUsd?: number
   costKind?: 'actual' | 'estimated'
+}
+
+export interface TokenPriceSheet {
+  inputPricePer1M: number
+  cachedInputPricePer1M: number
+  outputPricePer1M: number
+}
+
+export interface UsageSummary {
+  renderCount: number
+  totalInputTokens: number
+  totalOutputTokens: number
+  totalTokens: number
+  totalCostUsd: number | null
+  costKind: 'actual' | 'estimated' | 'mixed' | null
 }
 
 export interface RenderItemDetail {
@@ -197,7 +221,7 @@ export interface ImageProviderStatus {
   chatgptLoggedIn: boolean
   proxyRunning: boolean
   proxyPort: number | null
-  pricePerImageUsd: number | null
+  priceSheet: TokenPriceSheet | null
 }
 
 export interface ImageProviderSettings {
@@ -206,7 +230,7 @@ export interface ImageProviderSettings {
   model?: string
   apiKey?: string
   chatgptProxyPort?: number
-  pricePerImageUsd?: number
+  priceSheet?: Partial<TokenPriceSheet>
 }
 
 export interface ImageProviderTestResult {

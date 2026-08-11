@@ -13,6 +13,7 @@ import type {
   MaterialGroup,
   TaskDetail,
   TaskSummary,
+  UsageSummary,
   WorkspaceSummary
 } from './domain'
 
@@ -29,6 +30,8 @@ export interface WorkbenchApi {
   removeAssetFromGroup(groupId: string, assetId: string): Promise<void>
   createTask(input: { name: string; baselineGroupId: string; materialGroupIds: string[]; promptExtra: string }): Promise<string>
   listTasks(): Promise<TaskSummary[]>
+  getUsageSummary(): Promise<UsageSummary>
+  deleteTask(taskId: string): Promise<void>
   getTask(taskId: string): Promise<TaskDetail>
   queueTask(taskId: string): Promise<void>
   queueTasks(taskIds: string[]): Promise<BatchQueueResult>

@@ -60,6 +60,8 @@ function registerIpc(): void {
   ipcMain.handle('groups:remove-asset', (_event, groupId: string, assetId: string) => service.removeAssetFromGroup(groupId, assetId))
   ipcMain.handle('tasks:create', (_event, input) => service.createTask(input))
   ipcMain.handle('tasks:list', () => service.listTasks())
+  ipcMain.handle('usage:summary', () => service.getUsageSummary())
+  ipcMain.handle('tasks:delete', (_event, taskId: string) => service.deleteTask(taskId))
   ipcMain.handle('tasks:get', (_event, taskId: string) => service.getTaskDetail(taskId))
   ipcMain.handle('tasks:queue', (_event, taskId: string) => service.queueTask(taskId))
   ipcMain.handle('tasks:queue-batch', (_event, taskIds: string[]) => service.queueTasks(taskIds))

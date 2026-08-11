@@ -1,11 +1,16 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import type { ImageEndpointProtocol, ImageProviderMode, ImageProviderSettings, ImageProviderStatus } from '../shared/domain'
+import type { ImageEndpointProtocol, ImageProviderMode, ImageProviderSettings, ImageProviderStatus, TokenPriceSheet } from '../shared/domain'
 
-export const DEFAULT_API_KEY_BASE_URL = 'https://api.openai.com/v1'
-export const DEFAULT_API_KEY_IMAGE_MODEL = 'gpt-image-1'
+export const DEFAULT_API_KEY_BASE_URL = 'https://tokenx24.com/v1'
+export const DEFAULT_API_KEY_IMAGE_MODEL = 'gpt-image-2'
 export const DEFAULT_CHATGPT_PROXY_PORT = 10531
 export const DEFAULT_CHATGPT_IMAGE_MODEL = 'gpt-image-2'
+export const DEFAULT_GPT_IMAGE_2_PRICE_SHEET: TokenPriceSheet = {
+  inputPricePer1M: 8,
+  cachedInputPricePer1M: 2,
+  outputPricePer1M: 30
+}
 export const DEFAULT_IMAGE_EDIT_PATH = '/images/edits'
 export const DEFAULT_RESPONSES_PATH = '/responses'
 
@@ -33,7 +38,7 @@ interface StoredProviderConfig {
   model?: string
   encryptedApiKey?: string
   chatgptProxyPort?: number
-  pricePerImageUsd?: number
+  priceSheet?: TokenPriceSheet
 }
 
 export interface ActiveImageProviderSettings {
@@ -43,7 +48,7 @@ export interface ActiveImageProviderSettings {
   model: string
   apiKey: string | null
   chatgptProxyPort: number
-  pricePerImageUsd: number | null
+  priceSheet: TokenPriceSheet
 }
 
 export interface ProviderConfigStoreDeps {
@@ -85,7 +90,7 @@ export class ProviderConfigStore {
     const config = await this.read()
     const mode = normalizeMode(config.mode)
     if (mode === 'apikey') {
-      const endpointUrl = config.endpointUrl ?? migrateLegacyBaseUrl(config.baseUrl) ?? `${DEFAULT_API_KEY_BASE_URL}${DEFAULT_IMAGE_EDIT_PATH}`
+      const endpointUrl = config.endpointUrl ?? migrateLegacyBaseUrl(config.baseUrl) ?? `${DEFAULT_API_KEY_BASE_URL}${DEFAULT_RESPONSES_PATH}`
       return {
         mode,
         configured: Boolean(await this.decryptValue(config.encryptedApiKey ?? '')),
@@ -96,7 +101,7 @@ export class ProviderConfigStore {
         chatgptLoggedIn: false,
         proxyRunning: false,
         proxyPort: null,
-        pricePerImageUsd: config.pricePerImageUsd ?? null
+        priceSheet: resolvePriceSheet(config.priceSheet)
       }
     }
     if (mode === 'chatgpt') {
@@ -112,7 +117,7 @@ export class ProviderConfigStore {
         chatgptLoggedIn: false,
         proxyRunning: false,
         proxyPort,
-        pricePerImageUsd: config.pricePerImageUsd ?? null
+        priceSheet: resolvePriceSheet(config.priceSheet)
       }
     }
     return {
@@ -125,7 +130,7 @@ export class ProviderConfigStore {
       chatgptLoggedIn: false,
       proxyRunning: false,
       proxyPort: null,
-      pricePerImageUsd: null
+      priceSheet: null
     }
   }
 
@@ -135,7 +140,7 @@ export class ProviderConfigStore {
     if (mode === 'apikey') {
       const apiKey = await this.decryptValue(config.encryptedApiKey ?? '')
       if (!apiKey) return null
-      const endpointUrl = config.endpointUrl ?? migrateLegacyBaseUrl(config.baseUrl) ?? `${DEFAULT_API_KEY_BASE_URL}${DEFAULT_IMAGE_EDIT_PATH}`
+      const endpointUrl = config.endpointUrl ?? migrateLegacyBaseUrl(config.baseUrl) ?? `${DEFAULT_API_KEY_BASE_URL}${DEFAULT_RESPONSES_PATH}`
       return {
         mode,
         endpointUrl,
@@ -143,7 +148,7 @@ export class ProviderConfigStore {
         model: config.model ?? DEFAULT_API_KEY_IMAGE_MODEL,
         apiKey,
         chatgptProxyPort: DEFAULT_CHATGPT_PROXY_PORT,
-        pricePerImageUsd: config.pricePerImageUsd ?? null
+        priceSheet: resolvePriceSheet(config.priceSheet)
       }
     }
     if (mode === 'chatgpt') {
@@ -156,7 +161,7 @@ export class ProviderConfigStore {
         model: config.model ?? DEFAULT_CHATGPT_IMAGE_MODEL,
         apiKey: null,
         chatgptProxyPort: proxyPort,
-        pricePerImageUsd: config.pricePerImageUsd ?? null,
+        priceSheet: resolvePriceSheet(config.priceSheet),
       }
     }
     return null
@@ -170,7 +175,7 @@ export class ProviderConfigStore {
       return
     }
     if (mode === 'apikey') {
-      const endpointUrl = normalizeEndpointUrl(input.endpointUrl || existing.endpointUrl || migrateLegacyBaseUrl(existing.baseUrl) || `${DEFAULT_API_KEY_BASE_URL}${DEFAULT_IMAGE_EDIT_PATH}`)
+      const endpointUrl = normalizeEndpointUrl(input.endpointUrl || existing.endpointUrl || migrateLegacyBaseUrl(existing.baseUrl) || `${DEFAULT_API_KEY_BASE_URL}${DEFAULT_RESPONSES_PATH}`)
       const model = input.model?.trim() || DEFAULT_API_KEY_IMAGE_MODEL
       const endpointProtocol = detectEndpointProtocol(endpointUrl)
       if (endpointProtocol !== 'edits' && endpointProtocol !== 'responses') {
@@ -185,12 +190,12 @@ export class ProviderConfigStore {
         throw new Error('Please enter a valid image API Key.')
       }
       const changed = endpointUrl !== (existing.endpointUrl ?? migrateLegacyBaseUrl(existing.baseUrl)) || model !== existing.model
-      await this.write({ mode, endpointUrl, endpointVerified: changed ? false : (existing.endpointVerified ?? false), model, encryptedApiKey, pricePerImageUsd: normalizePrice(input.pricePerImageUsd) })
+      await this.write({ mode, endpointUrl, endpointVerified: changed ? false : (existing.endpointVerified ?? false), model, encryptedApiKey, priceSheet: normalizePriceSheet(input.priceSheet, existing.priceSheet) })
       return
     }
     const proxyPort = normalizePort(input.chatgptProxyPort ?? existing.chatgptProxyPort ?? DEFAULT_CHATGPT_PROXY_PORT)
     const model = input.model?.trim() || existing.model || DEFAULT_CHATGPT_IMAGE_MODEL
-    await this.write({ ...existing, mode: 'chatgpt', model, chatgptProxyPort: proxyPort, pricePerImageUsd: normalizePrice(input.pricePerImageUsd ?? existing.pricePerImageUsd) })
+    await this.write({ ...existing, mode: 'chatgpt', model, chatgptProxyPort: proxyPort, priceSheet: normalizePriceSheet(input.priceSheet, existing.priceSheet) })
   }
 
   async markEndpointVerified(): Promise<void> {
@@ -223,7 +228,7 @@ export class ProviderConfigStore {
         model: typeof value.model === 'string' ? value.model : undefined,
         encryptedApiKey: typeof value.encryptedApiKey === 'string' ? value.encryptedApiKey : undefined,
         chatgptProxyPort: typeof value.chatgptProxyPort === 'number' ? value.chatgptProxyPort : undefined,
-        pricePerImageUsd: typeof value.pricePerImageUsd === 'number' ? value.pricePerImageUsd : undefined
+        priceSheet: normalizePriceSheet(value.priceSheet, undefined)
       }
     } catch (error) {
       if (isMissingFile(error)) return { mode: 'simulated' }
@@ -284,6 +289,24 @@ function normalizePrice(value: unknown): number | undefined {
   const price = Number(value)
   if (!Number.isFinite(price) || price < 0 || price > 10000) throw new Error('Price must be a number between 0 and 10000.')
   return Math.round(price * 10000) / 10000
+}
+
+function normalizePriceSheet(value: Partial<TokenPriceSheet> | undefined, base: TokenPriceSheet | undefined): TokenPriceSheet | undefined {
+  if (!value && !base) return undefined
+  const fallback = base ?? DEFAULT_GPT_IMAGE_2_PRICE_SHEET
+  const input = normalizePrice(value?.inputPricePer1M)
+  const cached = normalizePrice(value?.cachedInputPricePer1M)
+  const output = normalizePrice(value?.outputPricePer1M)
+  if (!value) return fallback
+  return {
+    inputPricePer1M: input ?? fallback.inputPricePer1M,
+    cachedInputPricePer1M: cached ?? fallback.cachedInputPricePer1M,
+    outputPricePer1M: output ?? fallback.outputPricePer1M
+  }
+}
+
+function resolvePriceSheet(value: TokenPriceSheet | undefined): TokenPriceSheet {
+  return value ?? DEFAULT_GPT_IMAGE_2_PRICE_SHEET
 }
 
 function normalizeEndpointUrl(value: string): string {
