@@ -90,7 +90,7 @@ export class ProviderConfigStore {
     const config = await this.read()
     const mode = normalizeMode(config.mode)
     if (mode === 'apikey') {
-      const endpointUrl = config.endpointUrl ?? migrateLegacyBaseUrl(config.baseUrl) ?? `${DEFAULT_API_KEY_BASE_URL}${DEFAULT_RESPONSES_PATH}`
+      const endpointUrl = config.endpointUrl ?? migrateLegacyBaseUrl(config.baseUrl) ?? DEFAULT_API_KEY_BASE_URL
       return {
         mode,
         configured: Boolean(await this.decryptValue(config.encryptedApiKey ?? '')),
@@ -140,7 +140,7 @@ export class ProviderConfigStore {
     if (mode === 'apikey') {
       const apiKey = await this.decryptValue(config.encryptedApiKey ?? '')
       if (!apiKey) return null
-      const endpointUrl = config.endpointUrl ?? migrateLegacyBaseUrl(config.baseUrl) ?? `${DEFAULT_API_KEY_BASE_URL}${DEFAULT_RESPONSES_PATH}`
+      const endpointUrl = config.endpointUrl ?? migrateLegacyBaseUrl(config.baseUrl) ?? DEFAULT_API_KEY_BASE_URL
       return {
         mode,
         endpointUrl,
@@ -175,12 +175,9 @@ export class ProviderConfigStore {
       return
     }
     if (mode === 'apikey') {
-      const endpointUrl = normalizeEndpointUrl(input.endpointUrl || existing.endpointUrl || migrateLegacyBaseUrl(existing.baseUrl) || `${DEFAULT_API_KEY_BASE_URL}${DEFAULT_RESPONSES_PATH}`)
+      const endpointUrl = normalizeEndpointUrl(input.endpointUrl || existing.endpointUrl || migrateLegacyBaseUrl(existing.baseUrl) || DEFAULT_API_KEY_BASE_URL)
       const model = input.model?.trim() || DEFAULT_API_KEY_IMAGE_MODEL
       const endpointProtocol = detectEndpointProtocol(endpointUrl)
-      if (endpointProtocol !== 'edits' && endpointProtocol !== 'responses') {
-        throw new Error('材质替换必须使用 /v1/images/edits 或 /v1/responses 接口。/v1/images/generations 只支持文生图，不能接收原图和膜色参考图。')
-      }
       if (endpointProtocol === 'edits' && isDallE3(model)) {
         throw new Error('dall-e-3 does not support image editing.')
       }

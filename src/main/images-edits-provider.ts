@@ -44,7 +44,7 @@ export class OpenAiImagesEditsProvider implements ImageGenerationProvider {
   }
 
   supportsImageEdit(): boolean {
-    return this.settings.endpointProtocol === 'edits' || this.settings.endpointProtocol === 'responses'
+    return this.settings.mode === 'apikey' || this.settings.endpointProtocol === 'edits' || this.settings.endpointProtocol === 'responses'
   }
 
   async submit(request: MaterialReplacementRequest): Promise<ProviderSubmission> {
@@ -83,17 +83,33 @@ export class OpenAiImagesEditsProvider implements ImageGenerationProvider {
   }
 
   private async requestImage(request: MaterialReplacementRequest): Promise<{ image: Buffer; usage: ProviderUsage }> {
+    const errors: string[] = []
+    for (const endpointUrl of buildEndpointCandidates(this.settings.endpointUrl)) {
+      try {
+        return await this.requestImageAtEndpoint(endpointUrl, request)
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error)
+        errors.push(endpointUrl + ': ' + detail)
+      }
+    }
+    throw new Error('All configured image service endpoints failed. ' + errors.join(' | '))
+  }
+
+  private async requestImageAtEndpoint(endpointUrl: string, request: MaterialReplacementRequest): Promise<{ image: Buffer; usage: ProviderUsage }> {
     let lastError: Error | null = null
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
       const controller = new AbortController()
       const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
       try {
-        const { headers, body } = await buildRequest(this.settings, request)
-        const response = await fetch(this.settings.endpointUrl, { method: 'POST', headers, body, signal: controller.signal })
-        const payloadText = await response.text()
-        if (!response.ok) {
+        const { headers, body } = await buildRequest(this.settings, request, endpointUrl)
+        const response = await fetch(endpointUrl, { method: 'POST', headers, body, signal: controller.signal })
+        const responseBodyIsHtml = (response.headers.get('content-type') ?? '').toLowerCase().includes('text/html')
+        const payloadText = endpointProtocolOf(endpointUrl) === 'responses' && (response.status === 426 || (response.status === 502 && responseBodyIsHtml))
+          ? JSON.stringify(await requestResponsesOverWebSocket(endpointUrl, this.settings.apiKey, body, controller.signal))
+          : await response.text()
+        if (!response.ok && response.status !== 426) {
           lastError = new Error(extractErrorDetail(payloadText, response.status))
-          if (isRetryableStatus(response.status) && attempt < MAX_ATTEMPTS - 1) {
+          if (isRetryableStatus(response.status) && ![502, 503, 504].includes(response.status) && attempt < MAX_ATTEMPTS - 1) {
             await delay(retryDelay(response, attempt))
             continue
           }
@@ -109,8 +125,8 @@ export class OpenAiImagesEditsProvider implements ImageGenerationProvider {
         const result = payload.data?.[0]
         if (result?.b64_json) return { image: decodeImage(result.b64_json), usage }
         if (result?.url) return { image: await downloadResult(result.url, controller.signal), usage }
-        const responseImage = payload.output?.find((item) => item.type === 'image_generation_call' && typeof item.result === 'string')
-        if (responseImage?.result) return { image: decodeImage(responseImage.result), usage }
+        const encodedImage = findImagePayload(payload)
+        if (encodedImage) return { image: decodeImage(encodedImage), usage }
         lastError = new Error(extractUpstreamError(payload) ?? '图像服务未返回图片数据。请确认接口地址与模型支持图片生成/编辑。')
         if (attempt < MAX_ATTEMPTS - 1) {
           await delay(2_000 * (attempt + 1))
@@ -135,12 +151,40 @@ export class OpenAiImagesEditsProvider implements ImageGenerationProvider {
   }
 }
 
-async function buildRequest(settings: ActiveImageProviderSettings, request: MaterialReplacementRequest): Promise<{ headers: Record<string, string>; body: BodyInit }> {
+function endpointProtocolOf(endpointUrl: string): 'edits' | 'responses' | 'unknown' {
+  try {
+    const pathname = new URL(endpointUrl).pathname.toLowerCase()
+    if (pathname.endsWith('/images/edits')) return 'edits'
+    if (pathname.endsWith('/responses')) return 'responses'
+  } catch {
+    return 'unknown'
+  }
+  return 'unknown'
+}
+
+function buildEndpointCandidates(endpointUrl: string): string[] {
+  const normalized = endpointUrl.replace(/\/+$/, '')
+  let root = normalized
+  try {
+    const parsed = new URL(normalized)
+    const pathname = parsed.pathname.replace(/\/+$/, '')
+    for (const suffix of ['/responses', '/images/edits', '/images/generations']) {
+      if (pathname.toLowerCase().endsWith(suffix)) {
+        parsed.pathname = pathname.slice(0, -suffix.length) || '/'
+        parsed.search = ''
+        root = parsed.toString().replace(/\/$/, '')
+        break
+      }
+    }
+  } catch {
+    return [normalized]
+  }
+  return [...new Set([normalized, root + '/responses', root + '/images/edits'])]
+}
+
+async function buildRequest(settings: ActiveImageProviderSettings, request: MaterialReplacementRequest, endpointUrl: string): Promise<{ headers: Record<string, string>; body: BodyInit }> {
   const headers: Record<string, string> = {}
   if (settings.apiKey) headers.Authorization = `Bearer ${settings.apiKey}`
-  if (settings.endpointProtocol !== 'edits' && settings.endpointProtocol !== 'responses') {
-    throw new Error('当前地址不是图像编辑接口。材质替换必须使用 /v1/images/edits 或 /v1/responses；/v1/images/generations 仅支持文生图。')
-  }
   if (request.materialReferencePaths.length === 0) {
     throw new Error('材质替换请求缺少膜色参考图。请确认渲染任务包含一张目标膜色参考图。')
   }
@@ -166,20 +210,23 @@ async function buildRequest(settings: ActiveImageProviderSettings, request: Mate
     { filePath: request.materialReferencePaths[0], role: '1_material' },
     ...(request.productReferencePaths ?? []).map((filePath, index) => ({ filePath, role: `${index + 2}_product` }))
   ]
-  if (settings.endpointProtocol === 'responses') {
+  if (endpointProtocolOf(endpointUrl) !== 'edits') {
     const content: Array<Record<string, unknown>> = []
     for (const { filePath } of imageEntries) {
       const { buffer, mime } = await normalizeImageForUpload(filePath)
       content.push({ type: 'input_image', image_url: `data:${mime};base64,${buffer.toString('base64')}`, detail: 'high' })
     }
-    content.push({ type: 'input_text', text: prompt })
+    content.unshift({ type: 'input_text', text: prompt })
     return {
       headers: { ...headers, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: settings.model, input: [{ type: 'message', role: 'user', content }] })
+      body: JSON.stringify({
+        model: settings.model,
+        input: [{ role: 'user', content }],
+        tools: [{ type: 'image_generation', action: 'edit', input_fidelity: 'high', output_format: 'png', size: 'auto', quality: 'high' }],
+        tool_choice: { type: 'image_generation' },
+        stream: false
+      })
     }
-  }
-  if (settings.endpointProtocol !== 'edits') {
-    throw new Error('当前地址不是图像编辑接口。材质替换必须使用 /v1/images/edits 或 /v1/responses；/v1/images/generations 仅支持文生图。')
   }
   const form = new FormData()
   form.set('model', settings.model)
@@ -198,6 +245,84 @@ async function buildRequest(settings: ActiveImageProviderSettings, request: Mate
   return { headers, body: form }
 }
 
+async function requestResponsesOverWebSocket(endpointUrl: string, apiKey: string | null, body: BodyInit, signal: AbortSignal): Promise<ImagesEditResult> {
+  if (typeof body !== 'string') throw new Error('Responses WebSocket fallback requires a JSON request body.')
+  const websocketUrl = endpointUrl.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:')
+  const WebSocketConstructor = (globalThis as unknown as { WebSocket?: new (url: string, options?: unknown) => any }).WebSocket
+  if (!WebSocketConstructor) throw new Error('WebSocket is unavailable; cannot call /v1/responses.')
+  return await new Promise<ImagesEditResult>((resolve, reject) => {
+    let settled = false
+    let completed = false
+    let socket: any
+    const finish = (callback: () => void): void => {
+      if (settled) return
+      settled = true
+      signal.removeEventListener('abort', abort)
+      callback()
+    }
+    const abort = (): void => {
+      try { socket?.close() } catch { /* ignore close errors */ }
+      finish(() => reject(new Error('Responses WebSocket request was cancelled.')))
+    }
+    try {
+      socket = new WebSocketConstructor(websocketUrl, { headers: apiKey ? { Authorization: 'Bearer ' + apiKey } : {} })
+    } catch (error) {
+      finish(() => reject(error instanceof Error ? error : new Error(String(error))))
+      return
+    }
+    signal.addEventListener('abort', abort, { once: true })
+    socket.addEventListener('open', () => socket.send(body))
+    socket.addEventListener('message', (event: { data: unknown }) => {
+      const raw = typeof event.data === 'string' ? event.data : String(event.data)
+      let parsed: any
+      try { parsed = JSON.parse(raw) } catch { return }
+      if (parsed?.type === 'response.failed' || parsed?.type === 'error') {
+        const error = parsed.error ?? parsed.response?.error
+        finish(() => reject(new Error(error?.message ?? 'Responses WebSocket returned an error.')))
+        return
+      }
+      if (parsed?.type === 'response.completed') {
+        completed = true
+        const response = parsed.response ?? parsed
+        finish(() => { try { socket.close() } catch { /* ignore close errors */ }; resolve(response as ImagesEditResult) })
+      }
+    })
+    socket.addEventListener('error', (event: { message?: string }) => finish(() => reject(new Error(event.message || 'Responses WebSocket connection failed.'))))
+    socket.addEventListener('close', (event: { code?: number; reason?: string }) => {
+      if (completed || settled) return
+      const reason = event.reason ? ': ' + event.reason : ''
+      finish(() => reject(new Error('Responses WebSocket closed (' + (event.code ?? 'unknown') + ')' + reason)))
+    })
+  })
+}
+
+function findImagePayload(payload: unknown): string | null {
+  const visited = new Set<object>()
+  const visit = (value: unknown): string | null => {
+    if (!value || typeof value !== 'object') return null
+    if (visited.has(value)) return null
+    visited.add(value)
+    const record = value as Record<string, unknown>
+    for (const key of ['result', 'b64_json', 'image_base64']) {
+      const candidate = record[key]
+      if (typeof candidate === 'string' && candidate.length > 32) return candidate
+    }
+    for (const key of ['output', 'data', 'content']) {
+      const nested = record[key]
+      if (Array.isArray(nested)) {
+        for (const item of nested) {
+          const found = visit(item)
+          if (found) return found
+        }
+      } else {
+        const found = visit(nested)
+        if (found) return found
+      }
+    }
+    return null
+  }
+  return visit(payload)
+}
 function parseUsage(value: Record<string, unknown> | undefined, model: string, priceSheet: TokenPriceSheet): ProviderUsage {
   const inputTokens = numberValue(value, ['input_tokens', 'prompt_tokens', 'inputTokens'])
   const outputTokens = numberValue(value, ['output_tokens', 'completion_tokens', 'outputTokens'])

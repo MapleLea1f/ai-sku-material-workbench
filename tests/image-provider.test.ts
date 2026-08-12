@@ -60,7 +60,7 @@ test('ProviderConfigStore 默认模拟器，API Key 模式加密保存密钥且�
     const status = await store.getStatus()
     assert.equal(status.mode, 'apikey')
     assert.equal(status.configured, true)
-    assert.equal(status.endpointUrl, 'https://tokenx24.com/v1/responses')
+    assert.equal(status.endpointUrl, 'https://tokenx24.com/v1')
     assert.equal(status.model, 'gpt-image-2')
 
     const active = await store.getActiveImageProviderSettings()
@@ -69,6 +69,19 @@ test('ProviderConfigStore 默认模拟器，API Key 模式加密保存密钥且�
     const raw = await fs.readFile(path.join(folder, 'image-provider.json'), 'utf8')
     assert.ok(!raw.includes('sk-secret'), '明文密钥不得写入配置')
     assert.ok(raw.includes('enc:'), '密钥应以加密形式落盘')
+  } finally {
+    await fs.rm(folder, { recursive: true, force: true })
+  }
+})
+
+test('ProviderConfigStore accepts any valid HTTP endpoint URL', async () => {
+  const folder = await tempFolder()
+  const store = storeIn(folder)
+  try {
+    await store.saveImageProviderSettings({ mode: 'apikey', endpointUrl: 'https://example.com/custom/gateway', apiKey: 'sk-test' })
+    const status = await store.getStatus()
+    assert.equal(status.endpointUrl, 'https://example.com/custom/gateway')
+    assert.equal(status.endpointProtocol, 'unknown')
   } finally {
     await fs.rm(folder, { recursive: true, force: true })
   }
@@ -378,6 +391,104 @@ test('OpenAiImagesEditsProvider HTTP 错误时返回状态码与 API 错误码',
     assert.ok(status.error?.includes('unsupported_model'), '应包含 API 错误码，实际：' + String(status.error))
     assert.ok(status.error?.includes('does not support image editing'), '应包含错误描述，实际：' + String(status.error))
   } finally {
+    await close(server)
+    await fs.rm(folder, { recursive: true, force: true })
+  }
+})
+
+test('OpenAiImagesEditsProvider falls back from Responses HTTP 426 to WebSocket', async () => {
+  const folder = await tempFolder()
+  const png = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#336699' } }).png().toBuffer()
+  const baseline = path.join(folder, 'baseline.png')
+  const material = path.join(folder, 'material.png')
+  await Promise.all([fs.writeFile(baseline, png), fs.writeFile(material, png)])
+  const server = createServer((_req, res) => {
+    res.writeHead(426, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ error: { message: 'WebSocket upgrade required' } }))
+  })
+  const port = await listen(server)
+  const originalWebSocket = (globalThis as any).WebSocket
+  let sentBody: any
+  class FakeWebSocket {
+    private readonly listeners = new Map<string, Array<(event: any) => void>>()
+    addEventListener(type: string, listener: (event: any) => void): void {
+      this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener])
+      if (type === 'open') queueMicrotask(() => listener({}))
+    }
+    send(body: string): void {
+      sentBody = JSON.parse(body)
+      queueMicrotask(() => this.listeners.get('message')?.forEach((listener) => listener({ data: JSON.stringify({ type: 'response.completed', response: { output: [{ type: 'image_generation_call', result: png.toString('base64') }] } }) })))
+    }
+    close(): void {}
+  }
+  ;(globalThis as any).WebSocket = FakeWebSocket
+  try {
+    const provider = new OpenAiImagesEditsProvider({ mode: 'apikey', endpointProtocol: 'responses', endpointUrl: 'http://127.0.0.1:' + port + '/v1/responses', model: 'gpt-image-2', apiKey: 'sk-test', chatgptProxyPort: 10531 })
+    const submitted = await provider.submit({ renderCorrelationId: 'unit-test-responses-websocket', sourceImagePath: baseline, materialReferencePaths: [material], prompt: 'replace material', outputPath: path.join(folder, 'out.png') })
+    const status = await waitForCompleted(provider, submitted.externalId)
+    assert.equal(status.state, 'completed')
+    assert.equal(sentBody.input[0].role, 'user')
+    assert.equal(sentBody.tools[0].type, 'image_generation')
+    assert.equal(sentBody.tools[0].action, 'edit')
+    assert.equal(sentBody.tools[0].input_fidelity, 'high')
+    assert.equal(sentBody.stream, false)
+    assert.ok(await fs.stat(path.join(folder, 'out.png')))
+  } finally {
+    ;(globalThis as any).WebSocket = originalWebSocket
+    await close(server)
+    await fs.rm(folder, { recursive: true, force: true })
+  }
+})
+
+test('OpenAiImagesEditsProvider tries base, Responses, then image edits', async () => {
+  const folder = await tempFolder()
+  const png = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#336699' } }).png().toBuffer()
+  const baseline = path.join(folder, 'baseline.png')
+  const material = path.join(folder, 'material.png')
+  await Promise.all([fs.writeFile(baseline, png), fs.writeFile(material, png)])
+  const paths: string[] = []
+  const server = createServer((req, res) => {
+    paths.push(req.url ?? '')
+    const chunks: Buffer[] = []
+    req.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+    req.on('end', () => {
+      if (req.url === '/v1/images/edits') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ data: [{ b64_json: png.toString('base64') }] }))
+        return
+      }
+      if (req.url === '/v1/responses') {
+        res.writeHead(502, { 'Content-Type': 'text/html' })
+        res.end('<!doctype html><html><body>Bad gateway</body></html>')
+        return
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: { message: 'not found' } }))
+    })
+  })
+  const port = await listen(server)
+  const originalWebSocket = (globalThis as any).WebSocket
+  class FailingWebSocket {
+    private readonly listeners = new Map<string, Array<(event: any) => void>>()
+    addEventListener(type: string, listener: (event: any) => void): void {
+      this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener])
+      if (type === 'open') queueMicrotask(() => listener({}))
+    }
+    send(_body: string): void {
+      queueMicrotask(() => this.listeners.get('close')?.forEach((listener) => listener({ code: 1013, reason: 'no available account' })))
+    }
+    close(): void {}
+  }
+  ;(globalThis as any).WebSocket = FailingWebSocket
+  try {
+    const provider = new OpenAiImagesEditsProvider({ mode: 'apikey', endpointProtocol: 'unknown', endpointUrl: 'http://127.0.0.1:' + port + '/v1', model: 'gpt-image-2', apiKey: 'sk-test', chatgptProxyPort: 10531 })
+    const submitted = await provider.submit({ renderCorrelationId: 'unit-test-fallback-chain', sourceImagePath: baseline, materialReferencePaths: [material], prompt: 'replace material', outputPath: path.join(folder, 'out.png') })
+    const status = await waitForCompleted(provider, submitted.externalId)
+    assert.equal(status.state, 'completed')
+    assert.deepEqual(paths, ['/v1', '/v1/responses', '/v1/images/edits'])
+    assert.ok(await fs.stat(path.join(folder, 'out.png')))
+  } finally {
+    ;(globalThis as any).WebSocket = originalWebSocket
     await close(server)
     await fs.rm(folder, { recursive: true, force: true })
   }
