@@ -119,7 +119,8 @@ export class OpenAiImagesEditsProvider implements ImageGenerationProvider {
       this.requestControllers.set(externalId, controller)
       const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
       try {
-        const { headers, body } = await buildRequest(this.settings, request, endpointUrl, protocol)
+        const multipartField = protocol === 'edits' && attempt > 0 ? 'image[]' : 'image'
+        const { headers, body } = await buildRequest(this.settings, request, endpointUrl, protocol, multipartField)
         const response = await fetch(endpointUrl, { method: 'POST', headers, body, signal: controller.signal })
         const responseBodyIsHtml = (response.headers.get('content-type') ?? '').toLowerCase().includes('text/html')
         const payloadText = protocol === 'responses' && (response.status === 426 || (response.status === 502 && responseBodyIsHtml))
@@ -127,7 +128,7 @@ export class OpenAiImagesEditsProvider implements ImageGenerationProvider {
           : await response.text()
         if (!response.ok && response.status !== 426) {
           lastError = new Error(extractErrorDetail(payloadText, response.status))
-          if (isRetryableStatus(response.status) && ![502, 503, 504].includes(response.status) && attempt < MAX_ATTEMPTS - 1) {
+          if (isRetryableStatus(response.status) && attempt < MAX_ATTEMPTS - 1) {
             await delay(retryDelay(response, attempt))
             continue
           }
@@ -181,7 +182,7 @@ function buildEndpointCandidates(settings: ActiveImageProviderSettings): Array<{
   return candidates
 }
 
-async function buildRequest(settings: ActiveImageProviderSettings, request: MaterialReplacementRequest, endpointUrl: string, protocol: ImageEndpointProtocolChoice): Promise<{ headers: Record<string, string>; body: BodyInit }> {
+async function buildRequest(settings: ActiveImageProviderSettings, request: MaterialReplacementRequest, endpointUrl: string, protocol: ImageEndpointProtocolChoice, multipartField = 'image'): Promise<{ headers: Record<string, string>; body: BodyInit }> {
   const headers: Record<string, string> = {}
   if (settings.apiKey) headers.Authorization = `Bearer ${settings.apiKey}`
   if (request.materialReferencePaths.length === 0) {
@@ -239,7 +240,7 @@ async function buildRequest(settings: ActiveImageProviderSettings, request: Mate
   for (const { filePath, role } of imageEntries) {
     const { buffer, mime } = await normalizeImageForUpload(filePath)
     const extension = mime === 'image/jpeg' ? '.jpg' : mime === 'image/webp' ? '.webp' : '.png'
-    form.append('image[]', new Blob([new Uint8Array(buffer)], { type: mime }), `${role}${extension}`)
+    form.append(multipartField, new Blob([new Uint8Array(buffer)], { type: mime }), `${role}${extension}`)
   }
   return { headers, body: form }
 }

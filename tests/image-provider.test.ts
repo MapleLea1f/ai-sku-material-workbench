@@ -614,6 +614,52 @@ test('OpenAiImagesEditsProvider 主接口 500 时降级到手工配置的降级�
   }
 })
 
+test('OpenAiImagesEditsProvider 503 瞬时上游错误会重试并在恢复后完成', async () => {
+  const folder = await tempFolder()
+  const png = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#336699' } }).png().toBuffer()
+  const baseline = path.join(folder, 'baseline.png')
+  const material = path.join(folder, 'material.png')
+  await Promise.all([fs.writeFile(baseline, png), fs.writeFile(material, png)])
+  let attempts = 0
+  const server = createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      attempts += 1
+      if (attempts < 3) {
+        res.writeHead(503, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: { code: 'upstream_error', message: 'upstream failed' } }))
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ data: [{ b64_json: png.toString('base64') }] }))
+    })
+  })
+  const port = await listen(server)
+  try {
+    const provider = new OpenAiImagesEditsProvider({
+      mode: 'apikey',
+      endpointProtocol: 'responses',
+      endpointUrl: 'http://127.0.0.1:' + port + '/v1/responses',
+      model: 'gpt-image-2',
+      apiKey: 'sk-test',
+      chatgptProxyPort: 10531
+    })
+    const submitted = await provider.submit({
+      renderCorrelationId: 'unit-test-503-retry',
+      sourceImagePath: baseline,
+      materialReferencePaths: [material],
+      prompt: '替换为参考图材质',
+      outputPath: path.join(folder, 'out.png')
+    })
+    const status = await waitForCompleted(provider, submitted.externalId, 30000)
+    assert.equal(status.state, 'completed')
+    assert.equal(attempts, 3)
+    assert.ok(await fs.stat(path.join(folder, 'out.png')))
+  } finally {
+    await close(server)
+    await fs.rm(folder, { recursive: true, force: true })
+  }
+})
 test('OpenAiImagesEditsProvider 显式 edits 协议的自定义接口路径仍按 multipart 提交', async () => {
   const folder = await tempFolder()
   const png = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#336699' } }).png().toBuffer()
@@ -639,9 +685,47 @@ test('OpenAiImagesEditsProvider 显式 edits 协议的自定义接口路径仍�
     const status = await waitForCompleted(provider, submitted.externalId)
     assert.equal(status.state, 'completed')
     assert.ok(contentType.includes('multipart/form-data'), '自定义路径 + 显式 edits 协议应发送 multipart，实际 Content-Type：' + contentType)
-    assert.ok(requestBody.includes('name="image[]"'), 'multipart 应包含 image[] 字段')
+    assert.ok(requestBody.includes('name="image"'), 'multipart 首次应使用标准 image 字段')
     assert.ok(requestBody.includes('0_baseline.png') && requestBody.includes('1_material.png'), '应包含 0_baseline 与 1_material 图片')
     assert.ok(!requestBody.includes('"input_image"'), 'edits 协议不应发送 responses JSON 输入')
+  } finally {
+    await close(server)
+    await fs.rm(folder, { recursive: true, force: true })
+  }
+})
+
+test('OpenAiImagesEditsProvider edits 502 后切换到 image[] 字段重试', async () => {
+  const folder = await tempFolder()
+  const png = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#336699' } }).png().toBuffer()
+  const baseline = path.join(folder, 'baseline.png')
+  const material = path.join(folder, 'material.png')
+  await Promise.all([fs.writeFile(baseline, png), fs.writeFile(material, png)])
+  const fieldNames: string[] = []
+  let attempts = 0
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+    req.on('end', () => {
+      attempts += 1
+      const body = Buffer.concat(chunks).toString('latin1')
+      fieldNames.push(body.includes('name="image[]"') ? 'image[]' : body.includes('name="image"') ? 'image' : 'unknown')
+      if (attempts === 1) {
+        res.writeHead(502, { 'Content-Type': 'text/html' })
+        res.end('<!doctype html><html><body>Bad Gateway</body></html>')
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ data: [{ b64_json: png.toString('base64') }] }))
+    })
+  })
+  const port = await listen(server)
+  try {
+    const provider = new OpenAiImagesEditsProvider({ mode: 'apikey', endpointProtocol: 'edits', endpointUrl: 'http://127.0.0.1:' + port + '/v1/images/edits', model: 'gpt-image-2', apiKey: 'sk-test', chatgptProxyPort: 10531 })
+    const submitted = await provider.submit({ renderCorrelationId: 'unit-test-edits-field-fallback', sourceImagePath: baseline, materialReferencePaths: [material], prompt: 'replace material', outputPath: path.join(folder, 'out.png') })
+    const status = await waitForCompleted(provider, submitted.externalId, 30000)
+    assert.equal(status.state, 'completed')
+    assert.deepEqual(fieldNames, ['image', 'image[]'])
+    assert.ok(await fs.stat(path.join(folder, 'out.png')))
   } finally {
     await close(server)
     await fs.rm(folder, { recursive: true, force: true })

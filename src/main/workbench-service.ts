@@ -832,6 +832,15 @@ export class WorkbenchService {
     return `${safeFileName(task.name)}__${task.id.slice(0, 8)}`
   }
 
+  private async visualDifference(leftPath: string, rightPath: string): Promise<number> {
+    const read = (file: string) => sharp(file).resize(64, 64, { fit: 'fill' }).removeAlpha().raw().toBuffer()
+    const [left, right] = await Promise.all([read(leftPath), read(rightPath)])
+    const length = Math.min(left.length, right.length)
+    if (!length) return 0
+    let totalDifference = 0
+    for (let index = 0; index < length; index += 1) totalDifference += Math.abs(left[index] - right[index])
+    return totalDifference / (length * 255)
+  }
   private async structuralSimilarity(leftPath: string, rightPath: string): Promise<number> {
     const read = (file: string) => sharp(file).resize(48, 48, { fit: 'fill' }).grayscale().raw().toBuffer()
     const [left, right] = await Promise.all([read(leftPath), read(rightPath)])
@@ -861,6 +870,8 @@ export class WorkbenchService {
       const metadata = await sharp(outputPath).metadata()
       checks.push({ name: '图片可读性', passed: Boolean(metadata.width && metadata.height), detail: metadata.format ? `${metadata.format} 可读取` : '无法读取图片格式' })
       checks.push({ name: '尺寸与画幅', passed: metadata.width === source.width && metadata.height === source.height, detail: `${metadata.width} × ${metadata.height}，原图 ${source.width} × ${source.height}` })
+      const visualDifference = await this.visualDifference(source.storedPath, outputPath)
+      checks.push({ name: '材质变化', passed: visualDifference >= 0.005, detail: visualDifference >= 0.005 ? `检测到结果与原图存在视觉变化（差异 ${visualDifference.toFixed(3)}）` : '生成结果与原图几乎完全一致，疑似接口返回了原图，未执行材质替换。请检查模型是否支持图片编辑。' })
       const stats = await sharp(outputPath).stats()
       const lowVariation = stats.channels.every((channel) => channel.stdev < 1.2)
       const veryDark = stats.channels.every((channel) => channel.mean < 4)
