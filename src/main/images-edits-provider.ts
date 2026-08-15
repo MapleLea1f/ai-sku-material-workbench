@@ -4,8 +4,8 @@ import path from 'node:path'
 import sharp from 'sharp'
 // SCENE_MATERIAL_PROMPT is defined locally to avoid ESM resolution issues
 // with the test runner. Keep in sync with src/shared/domain.ts.
-const SCENE_MATERIAL_PROMPT = `当前任务是场景图换色，需要编辑的是场景图本身，不是单品设计稿。输入图片顺序：第 1 张是需要编辑的场景图，第 2 张是目标膜色参考图，第 3 张及以后是产品外观参考图（产品立面图、细节图等）。请先仔细对照产品外观参考图中产品的轮廓、结构、把手、比例和关键特征，在场景图中定位同一个目标产品；只替换该目标产品指定表面的颜色和纹理。场景中的其他产品、家具、墙面、地面、灯光、装饰、文字、标签和 Logo 必须保持不变，不得把整个场景或其他物品一起换色，也不得改变目标产品的位置、角度和比例。`
-import type { TokenPriceSheet } from '../shared/domain'
+const SCENE_MATERIAL_PROMPT = `当前任务是场景图换色，需要编辑的是场景图本身，不是单品设计稿。输入图片顺序：第 1 张是需要编辑的场景图，第 2 张是目标膜色参考图，第 3 张是产品外观参考图（产品立面图或细节图）。请先仔细对照产品外观参考图中产品的轮廓、结构、把手、比例和关键特征，在场景图中定位同一个目标产品；只替换该目标产品指定表面的颜色和纹理。场景中的其他产品、家具、墙面、地面、灯光、装饰、文字、标签和 Logo 必须保持不变，不得把整个场景或其他物品一起换色，也不得改变目标产品的位置、角度和比例。`
+import type { ImageEndpointProtocolChoice, TokenPriceSheet } from '../shared/domain'
 import type { ImageGenerationProvider, MaterialReplacementRequest, ProviderStatus, ProviderSubmission, ProviderUsage } from './provider'
 import type { ActiveImageProviderSettings } from './provider-config'
 
@@ -31,9 +31,11 @@ const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
 const DEFAULT_PRICE_SHEET: TokenPriceSheet = { inputPricePer1M: 8, cachedInputPricePer1M: 2, outputPricePer1M: 30 }
 
 /**
- * OpenAI-compatible image editing adapter. Material replacement is restricted to
- * the multipart edits endpoint with exactly two images: the first image is the
- * baseline that must be preserved, the second image is the material reference.
+ * OpenAI-compatible image generation adapter. Each render tries the configured
+ * primary endpoint first, then the optional user-configured fallback endpoint.
+ * Every endpoint carries an explicit protocol choice: 'edits' (multipart
+ * /images/edits) or 'responses' (JSON Responses image tool). For 'responses',
+ * an HTTP 426 or HTML 502 falls back to the Responses WebSocket protocol.
  */
 export class OpenAiImagesEditsProvider implements ImageGenerationProvider {
   private readonly jobs = new Map<string, ImageEditJob>()
@@ -41,11 +43,21 @@ export class OpenAiImagesEditsProvider implements ImageGenerationProvider {
   private readonly settings: ActiveImageProviderSettings
 
   constructor(settings: ActiveImageProviderSettings) {
-    this.settings = { ...settings, priceSheet: settings.priceSheet ?? DEFAULT_PRICE_SHEET }
+    this.settings = {
+      mode: settings.mode,
+      endpointUrl: settings.endpointUrl,
+      endpointProtocol: settings.endpointProtocol === 'edits' ? 'edits' : 'responses',
+      fallbackEndpointUrl: settings.fallbackEndpointUrl ?? null,
+      fallbackEndpointProtocol: settings.fallbackEndpointProtocol === 'edits' ? 'edits' : (settings.fallbackEndpointProtocol === 'responses' ? 'responses' : null),
+      model: settings.model,
+      apiKey: settings.apiKey ?? null,
+      chatgptProxyPort: settings.chatgptProxyPort,
+      priceSheet: settings.priceSheet ?? DEFAULT_PRICE_SHEET
+    }
   }
 
   supportsImageEdit(): boolean {
-    return this.settings.mode === 'apikey' || this.settings.endpointProtocol === 'edits' || this.settings.endpointProtocol === 'responses'
+    return this.settings.mode === 'apikey' || this.settings.mode === 'chatgpt'
   }
 
   async submit(request: MaterialReplacementRequest): Promise<ProviderSubmission> {
@@ -88,29 +100,29 @@ export class OpenAiImagesEditsProvider implements ImageGenerationProvider {
 
   private async requestImage(request: MaterialReplacementRequest, externalId: string): Promise<{ image: Buffer; usage: ProviderUsage }> {
     const errors: string[] = []
-    for (const endpointUrl of buildEndpointCandidates(this.settings.endpointUrl)) {
+    for (const candidate of buildEndpointCandidates(this.settings)) {
       try {
-        return await this.requestImageAtEndpoint(endpointUrl, request, externalId)
+        return await this.requestImageAtEndpoint(candidate.url, candidate.protocol, request, externalId)
       } catch (error) {
         if (this.jobs.get(externalId)?.status.state === 'cancelled') throw error
         const detail = error instanceof Error ? error.message : String(error)
-        errors.push(endpointUrl + ': ' + detail)
+        errors.push(`${candidate.url} (${candidate.protocol}): ${detail}`)
       }
     }
     throw new Error('All configured image service endpoints failed. ' + errors.join(' | '))
   }
 
-  private async requestImageAtEndpoint(endpointUrl: string, request: MaterialReplacementRequest, externalId: string): Promise<{ image: Buffer; usage: ProviderUsage }> {
+  private async requestImageAtEndpoint(endpointUrl: string, protocol: ImageEndpointProtocolChoice, request: MaterialReplacementRequest, externalId: string): Promise<{ image: Buffer; usage: ProviderUsage }> {
     let lastError: Error | null = null
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
       const controller = new AbortController()
       this.requestControllers.set(externalId, controller)
       const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
       try {
-        const { headers, body } = await buildRequest(this.settings, request, endpointUrl)
+        const { headers, body } = await buildRequest(this.settings, request, endpointUrl, protocol)
         const response = await fetch(endpointUrl, { method: 'POST', headers, body, signal: controller.signal })
         const responseBodyIsHtml = (response.headers.get('content-type') ?? '').toLowerCase().includes('text/html')
-        const payloadText = endpointProtocolOf(endpointUrl) === 'responses' && (response.status === 426 || (response.status === 502 && responseBodyIsHtml))
+        const payloadText = protocol === 'responses' && (response.status === 426 || (response.status === 502 && responseBodyIsHtml))
           ? JSON.stringify(await requestResponsesOverWebSocket(endpointUrl, this.settings.apiKey, body, controller.signal))
           : await response.text()
         if (!response.ok && response.status !== 426) {
@@ -159,38 +171,17 @@ export class OpenAiImagesEditsProvider implements ImageGenerationProvider {
   }
 }
 
-function endpointProtocolOf(endpointUrl: string): 'edits' | 'responses' | 'unknown' {
-  try {
-    const pathname = new URL(endpointUrl).pathname.toLowerCase()
-    if (pathname.endsWith('/images/edits')) return 'edits'
-    if (pathname.endsWith('/responses')) return 'responses'
-  } catch {
-    return 'unknown'
+function buildEndpointCandidates(settings: ActiveImageProviderSettings): Array<{ url: string; protocol: ImageEndpointProtocolChoice }> {
+  const candidates: Array<{ url: string; protocol: ImageEndpointProtocolChoice }> = [
+    { url: settings.endpointUrl, protocol: settings.endpointProtocol }
+  ]
+  if (settings.fallbackEndpointUrl && settings.fallbackEndpointUrl !== settings.endpointUrl) {
+    candidates.push({ url: settings.fallbackEndpointUrl, protocol: settings.fallbackEndpointProtocol ?? 'responses' })
   }
-  return 'unknown'
+  return candidates
 }
 
-function buildEndpointCandidates(endpointUrl: string): string[] {
-  const normalized = endpointUrl.replace(/\/+$/, '')
-  let root = normalized
-  try {
-    const parsed = new URL(normalized)
-    const pathname = parsed.pathname.replace(/\/+$/, '')
-    for (const suffix of ['/responses', '/images/edits', '/images/generations']) {
-      if (pathname.toLowerCase().endsWith(suffix)) {
-        parsed.pathname = pathname.slice(0, -suffix.length) || '/'
-        parsed.search = ''
-        root = parsed.toString().replace(/\/$/, '')
-        break
-      }
-    }
-  } catch {
-    return [normalized]
-  }
-  return [...new Set([normalized, root + '/responses', root + '/images/edits'])]
-}
-
-async function buildRequest(settings: ActiveImageProviderSettings, request: MaterialReplacementRequest, endpointUrl: string): Promise<{ headers: Record<string, string>; body: BodyInit }> {
+async function buildRequest(settings: ActiveImageProviderSettings, request: MaterialReplacementRequest, endpointUrl: string, protocol: ImageEndpointProtocolChoice): Promise<{ headers: Record<string, string>; body: BodyInit }> {
   const headers: Record<string, string> = {}
   if (settings.apiKey) headers.Authorization = `Bearer ${settings.apiKey}`
   if (request.materialReferencePaths.length === 0) {
@@ -218,7 +209,7 @@ async function buildRequest(settings: ActiveImageProviderSettings, request: Mate
     { filePath: request.materialReferencePaths[0], role: '1_material' },
     ...(request.productReferencePaths ?? []).map((filePath, index) => ({ filePath, role: `${index + 2}_product` }))
   ]
-  if (endpointProtocolOf(endpointUrl) !== 'edits') {
+  if (protocol !== 'edits') {
     const content: Array<Record<string, unknown>> = []
     for (const { filePath } of imageEntries) {
       const { buffer, mime } = await normalizeImageForUpload(filePath)

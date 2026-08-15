@@ -81,7 +81,9 @@ test('ProviderConfigStore accepts any valid HTTP endpoint URL', async () => {
     await store.saveImageProviderSettings({ mode: 'apikey', endpointUrl: 'https://example.com/custom/gateway', apiKey: 'sk-test' })
     const status = await store.getStatus()
     assert.equal(status.endpointUrl, 'https://example.com/custom/gateway')
-    assert.equal(status.endpointProtocol, 'unknown')
+    assert.equal(status.endpointProtocol, 'responses')
+    assert.equal(status.fallbackEndpointUrl, null)
+    assert.equal(status.fallbackEndpointProtocol, null)
   } finally {
     await fs.rm(folder, { recursive: true, force: true })
   }
@@ -117,6 +119,29 @@ test('ProviderConfigStore 拒绝 dall-e-3、无效 Base URL 与非法端口', as
     await assert.rejects(() => store.saveImageProviderSettings({ mode: 'apikey', endpointUrl: 'ftp://bad', model: 'gpt-image-2', apiKey: 'sk-x' }), /Endpoint URL/)
     await assert.rejects(() => store.saveImageProviderSettings({ mode: 'apikey', model: 'gpt-image-2' }), /API Key/)
     await assert.rejects(() => store.saveImageProviderSettings({ mode: 'chatgpt', chatgptProxyPort: 99999 }), /端口/)
+  } finally {
+    await fs.rm(folder, { recursive: true, force: true })
+  }
+})
+
+test('ProviderConfigStore 保存主接口协议与降级接口配置', async () => {
+  const folder = await tempFolder()
+  const store = storeIn(folder)
+  try {
+    await store.saveImageProviderSettings({ mode: 'apikey', endpointUrl: 'https://a.example.com/v1/custom', endpointProtocol: 'responses', fallbackEndpointUrl: 'https://b.example.com/v1/edits', fallbackEndpointProtocol: 'edits', apiKey: 'sk-test' })
+    const status = await store.getStatus()
+    assert.equal(status.endpointUrl, 'https://a.example.com/v1/custom')
+    assert.equal(status.endpointProtocol, 'responses')
+    assert.equal(status.fallbackEndpointUrl, 'https://b.example.com/v1/edits')
+    assert.equal(status.fallbackEndpointProtocol, 'edits')
+    const active = await store.getActiveImageProviderSettings()
+    assert.equal(active?.endpointProtocol, 'responses')
+    assert.equal(active?.fallbackEndpointUrl, 'https://b.example.com/v1/edits')
+    assert.equal(active?.fallbackEndpointProtocol, 'edits')
+    await assert.rejects(() => store.saveImageProviderSettings({ mode: 'apikey', endpointUrl: 'https://a.example.com/v1', fallbackEndpointUrl: 'https://a.example.com/v1', apiKey: 'sk-test' }), /不能与主接口地址相同/)
+    await assert.rejects(() => store.saveImageProviderSettings({ mode: 'apikey', endpointUrl: 'https://a.example.com/v1', fallbackEndpointUrl: 'ftp://bad', apiKey: 'sk-test' }), /Endpoint URL/)
+    await store.saveImageProviderSettings({ mode: 'apikey', endpointUrl: 'https://a.example.com/v1', fallbackEndpointUrl: '', apiKey: 'sk-test' })
+    assert.equal((await store.getStatus()).fallbackEndpointUrl, null)
   } finally {
     await fs.rm(folder, { recursive: true, force: true })
   }
@@ -474,7 +499,7 @@ test('OpenAiImagesEditsProvider falls back from Responses HTTP 426 to WebSocket'
   }
 })
 
-test('OpenAiImagesEditsProvider tries base, Responses, then image edits', async () => {
+test('OpenAiImagesEditsProvider 主接口失败时降级到手工配置的降级接口（responses → edits）', async () => {
   const folder = await tempFolder()
   const png = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#336699' } }).png().toBuffer()
   const baseline = path.join(folder, 'baseline.png')
@@ -515,11 +540,11 @@ test('OpenAiImagesEditsProvider tries base, Responses, then image edits', async 
   }
   ;(globalThis as any).WebSocket = FailingWebSocket
   try {
-    const provider = new OpenAiImagesEditsProvider({ mode: 'apikey', endpointProtocol: 'unknown', endpointUrl: 'http://127.0.0.1:' + port + '/v1', model: 'gpt-image-2', apiKey: 'sk-test', chatgptProxyPort: 10531 })
+    const provider = new OpenAiImagesEditsProvider({ mode: 'apikey', endpointProtocol: 'responses', endpointUrl: 'http://127.0.0.1:' + port + '/v1/responses', fallbackEndpointUrl: 'http://127.0.0.1:' + port + '/v1/images/edits', fallbackEndpointProtocol: 'edits', model: 'gpt-image-2', apiKey: 'sk-test', chatgptProxyPort: 10531 })
     const submitted = await provider.submit({ renderCorrelationId: 'unit-test-fallback-chain', sourceImagePath: baseline, materialReferencePaths: [material], prompt: 'replace material', outputPath: path.join(folder, 'out.png') })
     const status = await waitForCompleted(provider, submitted.externalId)
     assert.equal(status.state, 'completed')
-    assert.deepEqual(paths, ['/v1', '/v1/responses', '/v1/images/edits'])
+    assert.deepEqual(paths, ['/v1/responses', '/v1/images/edits'])
     assert.ok(await fs.stat(path.join(folder, 'out.png')))
   } finally {
     ;(globalThis as any).WebSocket = originalWebSocket
@@ -554,7 +579,7 @@ test('OpenAiImagesEditsProvider tries user-entered full /responses URL first', a
   }
 })
 
-test('OpenAiImagesEditsProvider falls back from entered /responses to /images/edits without base', async () => {
+test('OpenAiImagesEditsProvider 主接口 500 时降级到手工配置的降级接口', async () => {
   const folder = await tempFolder()
   const png = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#336699' } }).png().toBuffer()
   const baseline = path.join(folder, 'baseline.png')
@@ -577,12 +602,86 @@ test('OpenAiImagesEditsProvider falls back from entered /responses to /images/ed
   })
   const port = await listen(server)
   try {
-    const provider = new OpenAiImagesEditsProvider({ mode: 'apikey', endpointProtocol: 'responses', endpointUrl: 'http://127.0.0.1:' + port + '/v1/responses', model: 'gpt-image-2', apiKey: 'sk-test', chatgptProxyPort: 10531 })
+    const provider = new OpenAiImagesEditsProvider({ mode: 'apikey', endpointProtocol: 'responses', endpointUrl: 'http://127.0.0.1:' + port + '/v1/responses', fallbackEndpointUrl: 'http://127.0.0.1:' + port + '/v1/images/edits', fallbackEndpointProtocol: 'edits', model: 'gpt-image-2', apiKey: 'sk-test', chatgptProxyPort: 10531 })
     const submitted = await provider.submit({ renderCorrelationId: 'unit-test-entered-responses-fallback', sourceImagePath: baseline, materialReferencePaths: [material], prompt: 'replace material', outputPath: path.join(folder, 'out.png') })
     const status = await waitForCompleted(provider, submitted.externalId)
     assert.equal(status.state, 'completed')
     assert.deepEqual(paths, ['/v1/responses', '/v1/images/edits'])
     assert.ok(await fs.stat(path.join(folder, 'out.png')))
+  } finally {
+    await close(server)
+    await fs.rm(folder, { recursive: true, force: true })
+  }
+})
+
+test('OpenAiImagesEditsProvider 显式 edits 协议的自定义接口路径仍按 multipart 提交', async () => {
+  const folder = await tempFolder()
+  const png = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#336699' } }).png().toBuffer()
+  const baseline = path.join(folder, 'baseline.png')
+  const material = path.join(folder, 'material.png')
+  await Promise.all([fs.writeFile(baseline, png), fs.writeFile(material, png)])
+  let contentType = ''
+  let requestBody = ''
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+    req.on('end', () => {
+      contentType = req.headers['content-type'] ?? ''
+      requestBody = Buffer.concat(chunks).toString('latin1')
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ data: [{ b64_json: png.toString('base64') }] }))
+    })
+  })
+  const port = await listen(server)
+  try {
+    const provider = new OpenAiImagesEditsProvider({ mode: 'apikey', endpointProtocol: 'edits', endpointUrl: 'http://127.0.0.1:' + port + '/v1/custom-edit-endpoint', fallbackEndpointUrl: null, fallbackEndpointProtocol: null, model: 'gpt-image-2', apiKey: 'sk-test', chatgptProxyPort: 10531 })
+    const submitted = await provider.submit({ renderCorrelationId: 'unit-test-custom-edits', sourceImagePath: baseline, materialReferencePaths: [material], prompt: 'replace material', outputPath: path.join(folder, 'out.png') })
+    const status = await waitForCompleted(provider, submitted.externalId)
+    assert.equal(status.state, 'completed')
+    assert.ok(contentType.includes('multipart/form-data'), '自定义路径 + 显式 edits 协议应发送 multipart，实际 Content-Type：' + contentType)
+    assert.ok(requestBody.includes('name="image[]"'), 'multipart 应包含 image[] 字段')
+    assert.ok(requestBody.includes('0_baseline.png') && requestBody.includes('1_material.png'), '应包含 0_baseline 与 1_material 图片')
+    assert.ok(!requestBody.includes('"input_image"'), 'edits 协议不应发送 responses JSON 输入')
+  } finally {
+    await close(server)
+    await fs.rm(folder, { recursive: true, force: true })
+  }
+})
+
+test('OpenAiImagesEditsProvider 降级接口按显式 responses 协议发送 JSON', async () => {
+  const folder = await tempFolder()
+  const png = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#336699' } }).png().toBuffer()
+  const baseline = path.join(folder, 'baseline.png')
+  const material = path.join(folder, 'material.png')
+  await Promise.all([fs.writeFile(baseline, png), fs.writeFile(material, png)])
+  const paths: string[] = []
+  let fallbackBody = ''
+  const server = createServer((req, res) => {
+    paths.push(req.url ?? '')
+    const chunks: Buffer[] = []
+    req.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+    req.on('end', () => {
+      if (req.url === '/v1/edits-endpoint') {
+        res.writeHead(500, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: 'upstream error' } }))
+        return
+      }
+      fallbackBody = Buffer.concat(chunks).toString('utf8')
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ output: [{ type: 'image_generation_call', result: png.toString('base64') }] }))
+    })
+  })
+  const port = await listen(server)
+  try {
+    const provider = new OpenAiImagesEditsProvider({ mode: 'apikey', endpointProtocol: 'edits', endpointUrl: 'http://127.0.0.1:' + port + '/v1/edits-endpoint', fallbackEndpointUrl: 'http://127.0.0.1:' + port + '/v1/custom-responses', fallbackEndpointProtocol: 'responses', model: 'gpt-image-2', apiKey: 'sk-test', chatgptProxyPort: 10531 })
+    const submitted = await provider.submit({ renderCorrelationId: 'unit-test-fallback-responses', sourceImagePath: baseline, materialReferencePaths: [material], prompt: 'replace material', outputPath: path.join(folder, 'out.png') })
+    const status = await waitForCompleted(provider, submitted.externalId)
+    assert.equal(status.state, 'completed')
+    assert.deepEqual(paths, ['/v1/edits-endpoint', '/v1/custom-responses'])
+    const parsed = JSON.parse(fallbackBody) as { input: Array<{ role: string; content: Array<{ type: string }> }>; tools: Array<{ type: string }> }
+    assert.equal(parsed.input[0].role, 'user')
+    assert.deepEqual(parsed.tools, [{ type: 'image_generation' }])
+    assert.ok(parsed.input[0].content.some((item) => item.type === 'input_image'), '降级接口应发送 responses JSON input_image')
   } finally {
     await close(server)
     await fs.rm(folder, { recursive: true, force: true })

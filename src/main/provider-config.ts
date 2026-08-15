@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import type { ImageEndpointProtocol, ImageProviderMode, ImageProviderSettings, ImageProviderStatus, TokenPriceSheet } from '../shared/domain'
+import type { ImageEndpointProtocol, ImageEndpointProtocolChoice, ImageProviderMode, ImageProviderSettings, ImageProviderStatus, TokenPriceSheet } from '../shared/domain'
 
 export const DEFAULT_API_KEY_BASE_URL = 'https://tokenx24.com/v1'
 export const DEFAULT_API_KEY_IMAGE_MODEL = 'gpt-image-2'
@@ -34,6 +34,9 @@ interface StoredProviderConfig {
   mode: ImageProviderMode
   baseUrl?: string
   endpointUrl?: string
+  endpointProtocol?: ImageEndpointProtocolChoice
+  fallbackEndpointUrl?: string | null
+  fallbackEndpointProtocol?: ImageEndpointProtocolChoice | null
   endpointVerified?: boolean
   model?: string
   encryptedApiKey?: string
@@ -44,7 +47,9 @@ interface StoredProviderConfig {
 export interface ActiveImageProviderSettings {
   mode: 'apikey' | 'chatgpt'
   endpointUrl: string
-  endpointProtocol: ImageEndpointProtocol
+  endpointProtocol: ImageEndpointProtocolChoice
+  fallbackEndpointUrl: string | null
+  fallbackEndpointProtocol: ImageEndpointProtocolChoice | null
   model: string
   apiKey: string | null
   chatgptProxyPort: number
@@ -91,11 +96,14 @@ export class ProviderConfigStore {
     const mode = normalizeMode(config.mode)
     if (mode === 'apikey') {
       const endpointUrl = config.endpointUrl ?? migrateLegacyBaseUrl(config.baseUrl) ?? DEFAULT_API_KEY_BASE_URL
+      const fallbackEndpointUrl = config.fallbackEndpointUrl ?? null
       return {
         mode,
         configured: Boolean(await this.decryptValue(config.encryptedApiKey ?? '')),
         endpointUrl,
-        endpointProtocol: detectEndpointProtocol(endpointUrl),
+        endpointProtocol: resolveStoredProtocol(config.endpointProtocol, endpointUrl),
+        fallbackEndpointUrl,
+        fallbackEndpointProtocol: fallbackEndpointUrl ? resolveStoredProtocol(config.fallbackEndpointProtocol, fallbackEndpointUrl) : null,
         endpointVerified: config.endpointVerified ?? false,
         model: config.model ?? DEFAULT_API_KEY_IMAGE_MODEL,
         chatgptLoggedIn: false,
@@ -112,6 +120,8 @@ export class ProviderConfigStore {
         configured: true,
         endpointUrl,
         endpointProtocol: 'edits',
+        fallbackEndpointUrl: null,
+        fallbackEndpointProtocol: null,
         endpointVerified: false,
         model: config.model ?? DEFAULT_CHATGPT_IMAGE_MODEL,
         chatgptLoggedIn: false,
@@ -125,6 +135,8 @@ export class ProviderConfigStore {
       configured: true,
       endpointUrl: null,
       endpointProtocol: null,
+      fallbackEndpointUrl: null,
+      fallbackEndpointProtocol: null,
       endpointVerified: false,
       model: null,
       chatgptLoggedIn: false,
@@ -141,10 +153,13 @@ export class ProviderConfigStore {
       const apiKey = await this.decryptValue(config.encryptedApiKey ?? '')
       if (!apiKey) return null
       const endpointUrl = config.endpointUrl ?? migrateLegacyBaseUrl(config.baseUrl) ?? DEFAULT_API_KEY_BASE_URL
+      const fallbackEndpointUrl = config.fallbackEndpointUrl ?? null
       return {
         mode,
         endpointUrl,
-        endpointProtocol: detectEndpointProtocol(endpointUrl),
+        endpointProtocol: resolveStoredProtocol(config.endpointProtocol, endpointUrl),
+        fallbackEndpointUrl,
+        fallbackEndpointProtocol: fallbackEndpointUrl ? resolveStoredProtocol(config.fallbackEndpointProtocol, fallbackEndpointUrl) : null,
         model: config.model ?? DEFAULT_API_KEY_IMAGE_MODEL,
         apiKey,
         chatgptProxyPort: DEFAULT_CHATGPT_PROXY_PORT,
@@ -158,6 +173,8 @@ export class ProviderConfigStore {
         mode,
         endpointUrl,
         endpointProtocol: 'edits',
+        fallbackEndpointUrl: null,
+        fallbackEndpointProtocol: null,
         model: config.model ?? DEFAULT_CHATGPT_IMAGE_MODEL,
         apiKey: null,
         chatgptProxyPort: proxyPort,
@@ -177,17 +194,28 @@ export class ProviderConfigStore {
     if (mode === 'apikey') {
       const endpointUrl = normalizeEndpointUrl(input.endpointUrl || existing.endpointUrl || migrateLegacyBaseUrl(existing.baseUrl) || DEFAULT_API_KEY_BASE_URL)
       const model = input.model?.trim() || DEFAULT_API_KEY_IMAGE_MODEL
-      const endpointProtocol = detectEndpointProtocol(endpointUrl)
+      const endpointProtocol = resolveStoredProtocol(input.endpointProtocol, endpointUrl)
       if (endpointProtocol === 'edits' && isDallE3(model)) {
         throw new Error('dall-e-3 does not support image editing.')
       }
+      const fallbackEndpointUrl = typeof input.fallbackEndpointUrl === 'string'
+        ? (input.fallbackEndpointUrl.trim() ? normalizeEndpointUrl(input.fallbackEndpointUrl) : null)
+        : (existing.fallbackEndpointUrl ?? null)
+      if (fallbackEndpointUrl && fallbackEndpointUrl === endpointUrl) {
+        throw new Error('降级接口地址不能与主接口地址相同。')
+      }
+      const fallbackEndpointProtocol = fallbackEndpointUrl ? resolveStoredProtocol(input.fallbackEndpointProtocol, fallbackEndpointUrl) : null
       const suppliedApiKey = input.apiKey?.trim()
       const encryptedApiKey = suppliedApiKey ? await this.encryptValue(suppliedApiKey) : existing.encryptedApiKey
       if (!encryptedApiKey || !(await this.decryptValue(encryptedApiKey))) {
         throw new Error('Please enter a valid image API Key.')
       }
-      const changed = endpointUrl !== (existing.endpointUrl ?? migrateLegacyBaseUrl(existing.baseUrl)) || model !== existing.model
-      await this.write({ mode, endpointUrl, endpointVerified: changed ? false : (existing.endpointVerified ?? false), model, encryptedApiKey, priceSheet: normalizePriceSheet(input.priceSheet, existing.priceSheet) })
+      const changed = endpointUrl !== (existing.endpointUrl ?? migrateLegacyBaseUrl(existing.baseUrl))
+        || endpointProtocol !== existing.endpointProtocol
+        || fallbackEndpointUrl !== existing.fallbackEndpointUrl
+        || fallbackEndpointProtocol !== existing.fallbackEndpointProtocol
+        || model !== existing.model
+      await this.write({ mode, endpointUrl, endpointProtocol, fallbackEndpointUrl, fallbackEndpointProtocol, endpointVerified: changed ? false : (existing.endpointVerified ?? false), model, encryptedApiKey, priceSheet: normalizePriceSheet(input.priceSheet, existing.priceSheet) })
       return
     }
     const proxyPort = normalizePort(input.chatgptProxyPort ?? existing.chatgptProxyPort ?? DEFAULT_CHATGPT_PROXY_PORT)
@@ -220,6 +248,9 @@ export class ProviderConfigStore {
       return {
         mode: normalizeMode(value.mode),
         endpointUrl: typeof value.endpointUrl === 'string' ? value.endpointUrl : undefined,
+        endpointProtocol: normalizeProtocolChoice(value.endpointProtocol),
+        fallbackEndpointUrl: typeof value.fallbackEndpointUrl === 'string' ? value.fallbackEndpointUrl : undefined,
+        fallbackEndpointProtocol: normalizeProtocolChoice(value.fallbackEndpointProtocol),
         baseUrl: typeof value.baseUrl === 'string' ? value.baseUrl : undefined,
         endpointVerified: typeof value.endpointVerified === 'boolean' ? value.endpointVerified : undefined,
         model: typeof value.model === 'string' ? value.model : undefined,
@@ -317,6 +348,18 @@ function normalizeEndpointUrl(value: string): string {
     throw new Error('Endpoint URL must use http or https.')
   }
   return parsed.toString().replace(/\/$/, '')
+}
+
+function normalizeProtocolChoice(value: unknown): ImageEndpointProtocolChoice | undefined {
+  return value === 'edits' || value === 'responses' ? value : undefined
+}
+
+function toProtocolChoice(protocol: ImageEndpointProtocol): ImageEndpointProtocolChoice {
+  return protocol === 'edits' ? 'edits' : 'responses'
+}
+
+function resolveStoredProtocol(choice: ImageEndpointProtocolChoice | null | undefined, endpointUrl: string): ImageEndpointProtocolChoice {
+  return choice ?? toProtocolChoice(detectEndpointProtocol(endpointUrl))
 }
 
 function migrateLegacyBaseUrl(value: string | undefined): string | undefined {
