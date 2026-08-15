@@ -18,6 +18,7 @@ const api: WorkbenchApi = {
   deleteTask: (taskId) => ipcRenderer.invoke('tasks:delete', taskId),
   getTask: (taskId) => ipcRenderer.invoke('tasks:get', taskId),
   queueTask: (taskId) => ipcRenderer.invoke('tasks:queue', taskId),
+  cancelTask: (taskId) => ipcRenderer.invoke('tasks:cancel', taskId),
   queueTasks: (taskIds) => ipcRenderer.invoke('tasks:queue-batch', taskIds),
   approveRender: (versionId) => ipcRenderer.invoke('renders:approve', versionId),
   rerunRender: (renderItemId, promptExtra) => ipcRenderer.invoke('renders:rerun', renderItemId, promptExtra),

@@ -64,6 +64,7 @@ function registerIpc(): void {
   ipcMain.handle('tasks:delete', (_event, taskId: string) => service.deleteTask(taskId))
   ipcMain.handle('tasks:get', (_event, taskId: string) => service.getTaskDetail(taskId))
   ipcMain.handle('tasks:queue', (_event, taskId: string) => service.queueTask(taskId))
+  ipcMain.handle('tasks:cancel', (_event, taskId: string) => service.cancelTask(taskId))
   ipcMain.handle('tasks:queue-batch', (_event, taskIds: string[]) => service.queueTasks(taskIds))
   ipcMain.handle('renders:approve', (_event, versionId: string) => service.approveRender(versionId))
   ipcMain.handle('renders:rerun', (_event, renderItemId: string, promptExtra?: string) => service.rerunRender(renderItemId, promptExtra))

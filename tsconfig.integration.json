@@ -14,5 +14,5 @@
     "outDir": ".cache/integration-test",
     "types": ["node", "electron"]
   },
-  "include": ["src/main/**/*.ts", "src/shared/**/*.ts", "tests/import.integration.test.ts"]
+  "include": ["src/main/**/*.ts", "src/shared/**/*.ts", "tests/import.integration.test.ts", "tests/migration.integration.test.ts"]
 }

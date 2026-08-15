@@ -37,6 +37,7 @@ const DEFAULT_PRICE_SHEET: TokenPriceSheet = { inputPricePer1M: 8, cachedInputPr
  */
 export class OpenAiImagesEditsProvider implements ImageGenerationProvider {
   private readonly jobs = new Map<string, ImageEditJob>()
+  private readonly requestControllers = new Map<string, AbortController>()
   private readonly settings: ActiveImageProviderSettings
 
   constructor(settings: ActiveImageProviderSettings) {
@@ -61,7 +62,10 @@ export class OpenAiImagesEditsProvider implements ImageGenerationProvider {
 
   async cancel(externalId: string): Promise<void> {
     const job = this.jobs.get(externalId)
-    if (job && ['queued', 'processing'].includes(job.status.state)) job.status = { state: 'cancelled' }
+    if (job && ['queued', 'processing'].includes(job.status.state)) {
+      job.status = { state: 'cancelled' }
+      this.requestControllers.get(externalId)?.abort()
+    }
   }
 
   private async process(externalId: string): Promise<void> {
@@ -69,7 +73,7 @@ export class OpenAiImagesEditsProvider implements ImageGenerationProvider {
     if (!job) return
     try {
       job.status = { state: 'processing' }
-      const result = await this.requestImage(job.request)
+      const result = await this.requestImage(job.request, externalId)
       if (job.status.state === 'cancelled') return
       await fs.mkdir(path.dirname(job.request.outputPath), { recursive: true })
       const temporaryPath = `${job.request.outputPath}.part`
@@ -82,12 +86,13 @@ export class OpenAiImagesEditsProvider implements ImageGenerationProvider {
     }
   }
 
-  private async requestImage(request: MaterialReplacementRequest): Promise<{ image: Buffer; usage: ProviderUsage }> {
+  private async requestImage(request: MaterialReplacementRequest, externalId: string): Promise<{ image: Buffer; usage: ProviderUsage }> {
     const errors: string[] = []
     for (const endpointUrl of buildEndpointCandidates(this.settings.endpointUrl)) {
       try {
-        return await this.requestImageAtEndpoint(endpointUrl, request)
+        return await this.requestImageAtEndpoint(endpointUrl, request, externalId)
       } catch (error) {
+        if (this.jobs.get(externalId)?.status.state === 'cancelled') throw error
         const detail = error instanceof Error ? error.message : String(error)
         errors.push(endpointUrl + ': ' + detail)
       }
@@ -95,10 +100,11 @@ export class OpenAiImagesEditsProvider implements ImageGenerationProvider {
     throw new Error('All configured image service endpoints failed. ' + errors.join(' | '))
   }
 
-  private async requestImageAtEndpoint(endpointUrl: string, request: MaterialReplacementRequest): Promise<{ image: Buffer; usage: ProviderUsage }> {
+  private async requestImageAtEndpoint(endpointUrl: string, request: MaterialReplacementRequest, externalId: string): Promise<{ image: Buffer; usage: ProviderUsage }> {
     let lastError: Error | null = null
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
       const controller = new AbortController()
+      this.requestControllers.set(externalId, controller)
       const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
       try {
         const { headers, body } = await buildRequest(this.settings, request, endpointUrl)
@@ -134,6 +140,7 @@ export class OpenAiImagesEditsProvider implements ImageGenerationProvider {
         }
         throw lastError
       } catch (error) {
+        if (this.jobs.get(externalId)?.status.state === 'cancelled') throw error
         if (error instanceof Error && error.name === 'AbortError') {
           lastError = new Error('图像服务响应超时（2.5 分钟），该渲染项已标记为失败。')
           if (attempt < MAX_ATTEMPTS - 1) {
@@ -145,6 +152,7 @@ export class OpenAiImagesEditsProvider implements ImageGenerationProvider {
         throw error
       } finally {
         clearTimeout(timeout)
+        if (this.requestControllers.get(externalId) === controller) this.requestControllers.delete(externalId)
       }
     }
     throw lastError ?? new Error('图像服务在重试后仍未返回图片。')
@@ -222,7 +230,7 @@ async function buildRequest(settings: ActiveImageProviderSettings, request: Mate
       body: JSON.stringify({
         model: settings.model,
         input: [{ role: 'user', content }],
-        tools: [{ type: 'image_generation', action: 'edit', input_fidelity: 'high', output_format: 'png', size: 'auto', quality: 'high' }],
+        tools: [{ type: 'image_generation' }],
         tool_choice: { type: 'image_generation' },
         stream: false
       })

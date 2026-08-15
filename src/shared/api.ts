@@ -34,6 +34,7 @@ export interface WorkbenchApi {
   deleteTask(taskId: string): Promise<void>
   getTask(taskId: string): Promise<TaskDetail>
   queueTask(taskId: string): Promise<void>
+  cancelTask(taskId: string): Promise<void>
   queueTasks(taskIds: string[]): Promise<BatchQueueResult>
   approveRender(versionId: string): Promise<void>
   rerunRender(renderItemId: string, promptExtra?: string): Promise<void>

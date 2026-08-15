@@ -2,17 +2,17 @@
 
 当前安装包默认使用本地模拟器，并提供两种真实图像调用方式：
 
-- **API Key 直连**：调用任意 OpenAI 兼容服务的 `/v1/images/edits` 图像编辑接口（例如 OpenAI 官方 `https://api.openai.com/v1` 或第三方兼容网关）。在设置中填写 Base URL、模型与 API Key 即可使用。
+- **API Key 直连**：调用任意 OpenAI 兼容服务（例如 OpenAI 官方 `https://api.openai.com/v1` 或第三方兼容网关）。在设置中填写完整接口地址、模型与 API Key 即可使用；系统按“用户填写的地址 → `{base}/responses` → `{base}/images/edits`”的顺序自动兼容对应调用方式。
 - **ChatGPT 账号**：应用内置 openai-oauth 本地代理（默认 `http://127.0.0.1:10531/v1`）。首次用 ChatGPT 账号在浏览器完成 OAuth 登录一次，之后自动复用并刷新令牌；应用不接触账号密码。
 
-两种真实模式统一调用 `/v1/images/edits`（multipart，第一张为基准图，后续图片为膜色参考图）。已删除旧版基于 `/v1/responses` 图像工具（intco-proxy）的调用路径。未配置或切回模拟器时，不会调用外部服务。
+两种真实模式统一按 OpenAI 接口文档调用：`/responses` 使用 Responses 图像生成工具（`tools:[{type:"image_generation"}]`，输入为 `role:"user"` 消息与 `input_image`），`/images/edits` 使用 multipart 编辑接口。系统根据用户填写的完整接口地址自动选择并降级（地址原样 → `/responses` → `/images/edits`）。未配置或切回模拟器时，不会调用外部服务。
 
 ## 现有代码位置
 
 | 目的 | 位置 | 说明 |
 | --- | --- | --- |
 | 提供方统一契约 | `src/main/provider.ts` 的 `ImageGenerationProvider` | 必须实现 `submit`、`getStatus`、`cancel`。 |
-| Images 编辑适配器 | `src/main/images-edits-provider.ts` | API Key 与 ChatGPT 两种模式共用；发送 multipart 到 `/images/edits`，读取 Base64 或下载 URL 结果。 |
+| Images 编辑适配器 | `src/main/images-edits-provider.ts` | API Key 与 ChatGPT 两种模式共用；按地址自动选择 `/responses`（JSON）或 `/images/edits`（multipart），读取 Base64 或下载 URL 结果。 |
 | 本机加密配置 | `src/main/provider-config.ts` | API Key 使用 Electron `safeStorage` 加密；ChatGPT 模式不保存账密，OAuth 令牌文件路径由 `chatgptAuthFilePath()` 提供。 |
 | ChatGPT 代理管理器 | `src/main/chatgpt-proxy.ts` | 在主进程内启动/复用 openai-oauth 服务器，提供登录、退出、状态查询。 |
 | 任务调用提供方 | `src/main/workbench-service.ts` 的 `refreshImageProvider` | 按 `simulated` / `apikey` / `chatgpt` 三种模式选择提供方；ChatGPT 模式在代理就绪时才切到真实提供方。 |
@@ -23,9 +23,9 @@
 ## 使用 API Key 直连
 
 1. 在“设置 → 图像生成服务”选择“API Key 直连”。
-2. 填写 Base URL（默认 `https://api.openai.com/v1`，可改为任何 OpenAI 兼容服务）、模型（默认 `gpt-image-1`）与 API Key，点击“保存并启用”。
+2. 填写完整接口地址（默认 `https://tokenx24.com/v1`，可填写任意 OpenAI 兼容服务的 Base URL，或完整的 `/responses`、`/images/edits` 地址）、模型（默认 `gpt-image-2`）与 API Key，点击“保存并启用”。
 3. 点击“测试真实生成”，使用临时素材提交一次真实编辑，成功后立即删除测试素材与结果；失败时显示脱敏后的 HTTP、模型或服务错误。
-4. 测试成功后，新创建或重跑的渲染项会把第一张基准图、单张目标膜色参考图和冻结提示词一起提交给 `/v1/images/edits`。
+4. 测试成功后，新创建或重跑的渲染项会把输入图片（场景图或标准产品图、膜色参考图，必要时附加产品细节图）与冻结提示词一起提交；接口为 `/responses` 时按 Responses 图像工具提交，否则走 `/images/edits` multipart。
 
 ## 使用 ChatGPT 账号
 

@@ -75,6 +75,8 @@ export class WorkbenchService {
   private readonly pending = new Set<string>()
   private activeRenderCount = 0
   private schedulingQueue = false
+  private readonly activeProviderJobs = new Map<string, string>()
+  private readonly cancelledVersions = new Set<string>()
 
   async initialize(workspacePath: string): Promise<WorkspaceSummary> {
     this.db?.close()
@@ -411,6 +413,7 @@ export class WorkbenchService {
 
   listTasks(): TaskSummary[] {
     const db = this.requireDb()
+    db.refreshAllTaskStatuses()
     return db.listTasks().map((task) => {
       const baseline = db.getGroup(task.baselineGroupId)
       const stats = db.taskStats(task.id)
@@ -420,13 +423,15 @@ export class WorkbenchService {
         targetCount: db.listTaskMaterialGroups(task.id).length,
         renderCount: stats.renderCount,
         approvedCount: stats.approvedCount ?? 0,
-        reviewCount: stats.reviewCount ?? 0
+        reviewCount: stats.reviewCount ?? 0,
+        failedCount: stats.failedCount ?? 0
       }
     })
   }
 
   getTaskDetail(taskId: string): TaskDetail {
     const db = this.requireDb()
+    db.refreshTaskStatus(taskId)
     const task = db.getTask(taskId)
     if (!task) throw new Error('任务不存在')
     const baseline = db.getGroup(task.baselineGroupId)
@@ -448,6 +453,7 @@ export class WorkbenchService {
       renderCount: stats.renderCount,
       approvedCount: stats.approvedCount ?? 0,
       reviewCount: stats.reviewCount ?? 0,
+      failedCount: stats.failedCount ?? 0,
       snapshot,
       materialGroups: db.listTaskMaterialGroups(taskId),
       renders
@@ -518,6 +524,29 @@ export class WorkbenchService {
     transaction()
     versionIds.forEach((id) => this.pending.add(id))
     void this.runQueue()
+  }
+
+  async cancelTask(taskId: string): Promise<void> {
+    const db = this.requireDb()
+    const task = db.getTask(taskId)
+    if (!task) throw new Error('任务不存在')
+    if (task.status !== 'queued' && task.status !== 'processing') throw new Error('该任务当前没有正在生成的内容')
+    const items = db.listRenderItems(taskId)
+    const cancellationDetail = '用户已取消生成，本次渲染未继续执行。'
+    for (const item of items) {
+      const latest = db.latestVersionForItem(item.id)
+      if (!latest || (item.status !== 'queued' && item.status !== 'processing')) continue
+      this.pending.delete(latest.id)
+      this.cancelledVersions.add(latest.id)
+      const externalId = this.activeProviderJobs.get(latest.id)
+      if (externalId) {
+        await this.provider.cancel(externalId).catch(() => undefined)
+        this.activeProviderJobs.delete(latest.id)
+      }
+      db.updateRenderVersion(latest.id, { status: 'failed', precheck: { passed: false, checks: [{ name: '生成状态', passed: false, detail: cancellationDetail }] } })
+      db.setRenderItemStatus(item.id, 'failed')
+    }
+    db.setTaskStatus(taskId, 'failed')
   }
 
   queueTasks(taskIds: string[]): BatchQueueResult {
@@ -722,6 +751,7 @@ export class WorkbenchService {
   }
 
   private async processRender(versionId: string): Promise<void> {
+    if (this.cancelledVersions.delete(versionId)) return
     const db = this.requireDb()
     const input = db.getRenderVersionInput(versionId)
     if (!input) return
@@ -745,6 +775,7 @@ export class WorkbenchService {
         sourceImageRole: input.sourceImageRole,
         outputPath
       })
+      this.activeProviderJobs.set(versionId, submitted.externalId)
       const deadline = Date.now() + (this.provider instanceof OpenAiImagesEditsProvider ? REAL_RENDER_DEADLINE_MS : SIMULATED_RENDER_DEADLINE_MS)
       let status = await this.provider.getStatus(submitted.externalId)
       while (status.state === 'queued' || status.state === 'processing') {
@@ -757,11 +788,15 @@ export class WorkbenchService {
       }
       if (status.state !== 'completed' || !status.outputPath) throw new Error(status.error ?? '图像服务未返回结果')
       const precheck = await this.runPrecheck(input.source, status.outputPath)
+      this.activeProviderJobs.delete(versionId)
       db.updateRenderVersion(versionId, { outputPath: status.outputPath, status: 'needs_review', precheck, usage: status.usage })
       db.setRenderItemStatus(input.item.id, 'needs_review')
       db.refreshTaskStatus(input.item.taskId)
     } catch (error) {
-      db.updateRenderVersion(versionId, { status: 'failed', precheck: { passed: false, checks: [{ name: '生成服务', passed: false, detail: error instanceof Error ? error.message : '未知错误' }] } })
+      this.activeProviderJobs.delete(versionId)
+      const wasCancelled = this.cancelledVersions.delete(versionId)
+      const failureDetail = wasCancelled ? '用户已取消生成，本次渲染未继续执行。' : (error instanceof Error ? error.message : '未知错误')
+      db.updateRenderVersion(versionId, { status: 'failed', precheck: { passed: false, checks: [{ name: '生成服务', passed: false, detail: failureDetail }] } })
       db.setRenderItemStatus(input.item.id, 'failed')
       db.refreshTaskStatus(input.item.taskId)
     }

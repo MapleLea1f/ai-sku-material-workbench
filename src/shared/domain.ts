@@ -1,5 +1,5 @@
 export type AssetKind = 'baseline' | 'material'
-export type TaskStatus = 'draft' | 'queued' | 'processing' | 'completed' | 'failed'
+export type TaskStatus = 'draft' | 'queued' | 'processing' | 'needs_review' | 'completed' | 'failed'
 export type RenderStatus = 'queued' | 'processing' | 'needs_review' | 'approved' | 'failed'
 export type ImageProviderMode = 'simulated' | 'apikey' | 'chatgpt'
 export type ImageEndpointProtocol = 'edits' | 'responses' | 'generations' | 'unknown'
@@ -109,6 +109,7 @@ export interface TaskSummary {
   renderCount: number
   approvedCount: number
   reviewCount: number
+  failedCount: number
   createdAt: string
 }
 

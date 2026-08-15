@@ -176,6 +176,39 @@ test('OpenAiImagesEditsProvider 以 multipart 调用 /images/edits 并携带 Aut
   }
 })
 
+test('OpenAiImagesEditsProvider preserves scene multi-image order for edits', async () => {
+  const folder = await tempFolder()
+  const png = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#336699' } }).png().toBuffer()
+  const scene = path.join(folder, 'scene.png')
+  const material = path.join(folder, 'material.png')
+  const product = path.join(folder, 'product.png')
+  const detail = path.join(folder, 'detail.png')
+  await Promise.all([fs.writeFile(scene, png), fs.writeFile(material, png), fs.writeFile(product, png), fs.writeFile(detail, png)])
+  let requestBody = ''
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+    req.on('end', () => {
+      requestBody = Buffer.concat(chunks).toString('latin1')
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ data: [{ b64_json: png.toString('base64') }] }))
+    })
+  })
+  const port = await listen(server)
+  try {
+    const provider = new OpenAiImagesEditsProvider({ mode: 'apikey', endpointProtocol: 'edits', endpointUrl: 'http://127.0.0.1:' + port + '/v1/images/edits', model: 'gpt-image-2', apiKey: 'sk-test', chatgptProxyPort: 10531 })
+    const submitted = await provider.submit({ renderCorrelationId: 'unit-test-scene-order', sourceImagePath: scene, sourceImageRole: 'scene', materialReferencePaths: [material], productReferencePaths: [product, detail], prompt: 'replace scene product material', outputPath: path.join(folder, 'out.png') })
+    const status = await waitForCompleted(provider, submitted.externalId)
+    assert.equal(status.state, 'completed')
+    assert.ok(requestBody.indexOf('0_scene.png') < requestBody.indexOf('1_material.png'))
+    assert.ok(requestBody.indexOf('1_material.png') < requestBody.indexOf('2_product.png'))
+    assert.ok(requestBody.indexOf('2_product.png') < requestBody.indexOf('3_product.png'))
+  } finally {
+    await close(server)
+    await fs.rm(folder, { recursive: true, force: true })
+  }
+})
+
 test('OpenAiImagesEditsProvider ChatGPT 模式不发送 Authorization，并支持 URL 结果下载', async () => {
   const folder = await tempFolder()
   const png = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#336699' } }).png().toBuffer()
@@ -428,10 +461,11 @@ test('OpenAiImagesEditsProvider falls back from Responses HTTP 426 to WebSocket'
     const status = await waitForCompleted(provider, submitted.externalId)
     assert.equal(status.state, 'completed')
     assert.equal(sentBody.input[0].role, 'user')
-    assert.equal(sentBody.tools[0].type, 'image_generation')
-    assert.equal(sentBody.tools[0].action, 'edit')
-    assert.equal(sentBody.tools[0].input_fidelity, 'high')
+    assert.deepEqual(sentBody.tools, [{ type: 'image_generation' }])
+    assert.deepEqual(sentBody.tool_choice, { type: 'image_generation' })
     assert.equal(sentBody.stream, false)
+    assert.equal(sentBody.input[0].content[0].type, 'input_text')
+    assert.equal(sentBody.input[0].content[1].type, 'input_image')
     assert.ok(await fs.stat(path.join(folder, 'out.png')))
   } finally {
     ;(globalThis as any).WebSocket = originalWebSocket
@@ -489,6 +523,67 @@ test('OpenAiImagesEditsProvider tries base, Responses, then image edits', async 
     assert.ok(await fs.stat(path.join(folder, 'out.png')))
   } finally {
     ;(globalThis as any).WebSocket = originalWebSocket
+    await close(server)
+    await fs.rm(folder, { recursive: true, force: true })
+  }
+})
+
+test('OpenAiImagesEditsProvider tries user-entered full /responses URL first', async () => {
+  const folder = await tempFolder()
+  const png = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#336699' } }).png().toBuffer()
+  const baseline = path.join(folder, 'baseline.png')
+  const material = path.join(folder, 'material.png')
+  await Promise.all([fs.writeFile(baseline, png), fs.writeFile(material, png)])
+  const paths: string[] = []
+  const server = createServer((req, res) => {
+    paths.push(req.url ?? '')
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ output: [{ type: 'image_generation_call', result: png.toString('base64') }] }))
+  })
+  const port = await listen(server)
+  try {
+    const provider = new OpenAiImagesEditsProvider({ mode: 'apikey', endpointProtocol: 'responses', endpointUrl: 'http://127.0.0.1:' + port + '/v1/responses', model: 'gpt-image-2', apiKey: 'sk-test', chatgptProxyPort: 10531 })
+    const submitted = await provider.submit({ renderCorrelationId: 'unit-test-entered-responses-first', sourceImagePath: baseline, materialReferencePaths: [material], prompt: 'replace material', outputPath: path.join(folder, 'out.png') })
+    const status = await waitForCompleted(provider, submitted.externalId)
+    assert.equal(status.state, 'completed')
+    assert.deepEqual(paths, ['/v1/responses'])
+    assert.ok(await fs.stat(path.join(folder, 'out.png')))
+  } finally {
+    await close(server)
+    await fs.rm(folder, { recursive: true, force: true })
+  }
+})
+
+test('OpenAiImagesEditsProvider falls back from entered /responses to /images/edits without base', async () => {
+  const folder = await tempFolder()
+  const png = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#336699' } }).png().toBuffer()
+  const baseline = path.join(folder, 'baseline.png')
+  const material = path.join(folder, 'material.png')
+  await Promise.all([fs.writeFile(baseline, png), fs.writeFile(material, png)])
+  const paths: string[] = []
+  const server = createServer((req, res) => {
+    paths.push(req.url ?? '')
+    const chunks: Buffer[] = []
+    req.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+    req.on('end', () => {
+      if (req.url === '/v1/responses') {
+        res.writeHead(500, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: 'upstream error' } }))
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ data: [{ b64_json: png.toString('base64') }] }))
+    })
+  })
+  const port = await listen(server)
+  try {
+    const provider = new OpenAiImagesEditsProvider({ mode: 'apikey', endpointProtocol: 'responses', endpointUrl: 'http://127.0.0.1:' + port + '/v1/responses', model: 'gpt-image-2', apiKey: 'sk-test', chatgptProxyPort: 10531 })
+    const submitted = await provider.submit({ renderCorrelationId: 'unit-test-entered-responses-fallback', sourceImagePath: baseline, materialReferencePaths: [material], prompt: 'replace material', outputPath: path.join(folder, 'out.png') })
+    const status = await waitForCompleted(provider, submitted.externalId)
+    assert.equal(status.state, 'completed')
+    assert.deepEqual(paths, ['/v1/responses', '/v1/images/edits'])
+    assert.ok(await fs.stat(path.join(folder, 'out.png')))
+  } finally {
     await close(server)
     await fs.rm(folder, { recursive: true, force: true })
   }

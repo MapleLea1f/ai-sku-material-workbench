@@ -67,6 +67,18 @@ export class WorkbenchDatabase {
   }
 
   private migrate(): void {
+    const tableExists = (tableName: string): boolean => Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName))
+    const tableCount = (tableName: string): number => (this.db.prepare(`SELECT COUNT(*) as c FROM ${tableName}`).get() as { c: number }).c
+    // Recover an interrupted task-table rebuild before any CREATE TABLE runs, so a freshly
+    // recreated empty `tasks` table can never shadow a data-bearing `tasks_new`.
+    if (tableExists('tasks_new')) {
+      if (!tableExists('tasks') || tableCount('tasks') === 0) {
+        if (tableExists('tasks')) this.db.exec('DROP TABLE tasks')
+        this.db.exec('ALTER TABLE tasks_new RENAME TO tasks')
+      } else {
+        this.db.exec('DROP TABLE tasks_new')
+      }
+    }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS settings (
         key TEXT PRIMARY KEY,
@@ -112,7 +124,7 @@ export class WorkbenchDatabase {
         name TEXT NOT NULL,
         baseline_group_id TEXT NOT NULL REFERENCES asset_groups(id),
         prompt_extra TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL CHECK(status IN ('draft','queued','processing','completed','failed')),
+        status TEXT NOT NULL CHECK(status IN ('draft','queued','processing','needs_review','completed','failed')),
         created_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS task_material_groups (
@@ -163,6 +175,102 @@ export class WorkbenchDatabase {
       CREATE INDEX IF NOT EXISTS idx_assets_kind ON assets(kind);
       CREATE INDEX IF NOT EXISTS idx_render_versions_item ON render_versions(render_item_id, version_number DESC);
     `)
+    const dropLegacySyncTriggers = (): void => {
+      this.db.exec('DROP TRIGGER IF EXISTS tasks_sync_legacy_insert; DROP TRIGGER IF EXISTS tasks_sync_legacy_update; DROP TRIGGER IF EXISTS tasks_sync_legacy_delete;')
+    }
+    const taskTableSql = (this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'").get() as { sql?: string } | undefined)?.sql ?? ''
+    if (taskTableSql && !taskTableSql.includes("'needs_review'")) {
+      this.db.pragma('foreign_keys = OFF')
+      try {
+        this.db.exec("DROP TABLE IF EXISTS tasks_new")
+        this.db.exec("CREATE TABLE tasks_new (id TEXT PRIMARY KEY, name TEXT NOT NULL, baseline_group_id TEXT NOT NULL REFERENCES asset_groups(id), prompt_extra TEXT NOT NULL DEFAULT '', status TEXT NOT NULL CHECK(status IN ('draft','queued','processing','needs_review','completed','failed')), created_at TEXT NOT NULL)")
+        this.db.exec('INSERT INTO tasks_new SELECT id,name,baseline_group_id,prompt_extra,status,created_at FROM tasks')
+        this.db.exec('DROP TABLE tasks')
+        this.db.exec('ALTER TABLE tasks_new RENAME TO tasks')
+      } finally {
+        this.db.pragma('foreign_keys = ON')
+      }
+    }
+
+    // The 08-12 migration renamed `tasks` to `tasks_legacy_status`, which made SQLite rewrite
+    // child-table foreign keys to reference the legacy name. Rebuild those tables so render,
+    // snapshot, material and export links point at the real `tasks` table again. Without this,
+    // INSERT OR REPLACE on the legacy mirror deletes-and-reinserts task rows and cascades into
+    // render data, silently wiping the outputs of every task still present in the mirror.
+    const repairLegacyTaskLinks = (table: string, createSql: string): void => {
+      const referencesLegacy = (this.db.prepare(`PRAGMA foreign_key_list(${table})`).all() as Array<{ table: string }>).some((fk) => fk.table === 'tasks_legacy_status')
+      if (!referencesLegacy) return
+      this.db.pragma('foreign_keys = OFF')
+      try {
+        this.db.exec(`DROP TABLE IF EXISTS ${table}_new`)
+        this.db.exec(createSql.replace(`CREATE TABLE ${table}`, `CREATE TABLE ${table}_new`))
+        this.db.exec(`INSERT INTO ${table}_new SELECT * FROM ${table}`)
+        this.db.exec(`DROP TABLE ${table}`)
+        this.db.exec(`ALTER TABLE ${table}_new RENAME TO ${table}`)
+      } finally {
+        this.db.pragma('foreign_keys = ON')
+      }
+    }
+    repairLegacyTaskLinks('task_material_groups', `CREATE TABLE task_material_groups (
+      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      material_group_id TEXT NOT NULL REFERENCES asset_groups(id),
+      PRIMARY KEY(task_id, material_group_id)
+    )`)
+    repairLegacyTaskLinks('task_snapshots', `CREATE TABLE task_snapshots (
+      id TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      prompt TEXT NOT NULL,
+      prompt_version TEXT NOT NULL,
+      manifest_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )`)
+    repairLegacyTaskLinks('render_items', `CREATE TABLE render_items (
+      id TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      snapshot_id TEXT NOT NULL REFERENCES task_snapshots(id),
+      baseline_asset_id TEXT NOT NULL REFERENCES assets(id),
+      baseline_version_id TEXT NOT NULL REFERENCES asset_versions(id),
+      material_group_id TEXT NOT NULL REFERENCES asset_groups(id),
+      target_code TEXT,
+      status TEXT NOT NULL CHECK(status IN ('queued','processing','needs_review','approved','failed')),
+      created_at TEXT NOT NULL
+    )`)
+    repairLegacyTaskLinks('exports', `CREATE TABLE exports (
+      id TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL REFERENCES tasks(id),
+      material_group_id TEXT NOT NULL REFERENCES asset_groups(id),
+      output_path TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )`)
+
+    if (tableExists('tasks_legacy_status_new')) {
+      dropLegacySyncTriggers()
+      if (tableExists('tasks_legacy_status')) this.db.exec('DROP TABLE tasks_legacy_status_new')
+      else this.db.exec('ALTER TABLE tasks_legacy_status_new RENAME TO tasks_legacy_status')
+    }
+    if (tableExists('tasks_legacy_status')) {
+      const legacyTableSql = (this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks_legacy_status'").get() as { sql?: string } | undefined)?.sql ?? ''
+      if (legacyTableSql && !legacyTableSql.includes("'needs_review'")) {
+        dropLegacySyncTriggers()
+        this.db.pragma('foreign_keys = OFF')
+        try {
+          this.db.exec('DROP TABLE IF EXISTS tasks_legacy_status_new')
+          this.db.exec("CREATE TABLE tasks_legacy_status_new (id TEXT PRIMARY KEY, name TEXT NOT NULL, baseline_group_id TEXT NOT NULL, prompt_extra TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, created_at TEXT NOT NULL)")
+          this.db.exec('INSERT INTO tasks_legacy_status_new SELECT id,name,baseline_group_id,prompt_extra,status,created_at FROM tasks_legacy_status')
+          this.db.exec('DROP TABLE tasks_legacy_status')
+          this.db.exec('ALTER TABLE tasks_legacy_status_new RENAME TO tasks_legacy_status')
+        } finally {
+          this.db.pragma('foreign_keys = ON')
+        }
+      }
+    }
+    if (tableExists('tasks')) {
+      this.db.exec("CREATE TABLE IF NOT EXISTS tasks_legacy_status (id TEXT PRIMARY KEY, name TEXT NOT NULL, baseline_group_id TEXT NOT NULL, prompt_extra TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, created_at TEXT NOT NULL)")
+      this.db.exec('INSERT OR REPLACE INTO tasks_legacy_status SELECT id,name,baseline_group_id,prompt_extra,status,created_at FROM tasks')
+      this.db.exec("CREATE TRIGGER IF NOT EXISTS tasks_sync_legacy_insert AFTER INSERT ON tasks BEGIN INSERT OR REPLACE INTO tasks_legacy_status VALUES (NEW.id,NEW.name,NEW.baseline_group_id,NEW.prompt_extra,NEW.status,NEW.created_at); END")
+      this.db.exec("CREATE TRIGGER IF NOT EXISTS tasks_sync_legacy_update AFTER UPDATE ON tasks BEGIN UPDATE tasks_legacy_status SET name=NEW.name,baseline_group_id=NEW.baseline_group_id,prompt_extra=NEW.prompt_extra,status=NEW.status,created_at=NEW.created_at WHERE id=NEW.id; END")
+      this.db.exec("CREATE TRIGGER IF NOT EXISTS tasks_sync_legacy_delete AFTER DELETE ON tasks BEGIN DELETE FROM tasks_legacy_status WHERE id=OLD.id; END")
+    }
     const groupColumns = this.db.prepare('PRAGMA table_info(asset_groups)').all() as Array<{ name: string }>
     if (!groupColumns.some((column) => column.name === 'deleted_at')) {
       this.db.exec('ALTER TABLE asset_groups ADD COLUMN deleted_at TEXT')
@@ -455,10 +563,16 @@ export class WorkbenchDatabase {
       FROM render_versions WHERE render_item_id = ? ORDER BY version_number DESC`).all(itemId) as RenderVersionRecord[]
   }
 
-  taskStats(taskId: string): { renderCount: number; approvedCount: number; reviewCount: number } {
+  refreshAllTaskStatuses(): void {
+    const taskIds = this.db.prepare("SELECT id FROM tasks WHERE status <> 'draft'").all() as Array<{ id: string }>
+    for (const task of taskIds) this.refreshTaskStatus(task.id)
+  }
+
+  taskStats(taskId: string): { renderCount: number; approvedCount: number; reviewCount: number; failedCount: number } {
     return this.db.prepare(`SELECT COUNT(*) as renderCount,
       SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END) as approvedCount,
-      SUM(CASE WHEN status = 'needs_review' THEN 1 ELSE 0 END) as reviewCount FROM render_items WHERE task_id = ?`).get(taskId) as { renderCount: number; approvedCount: number; reviewCount: number }
+      SUM(CASE WHEN status = 'needs_review' THEN 1 ELSE 0 END) as reviewCount,
+      SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failedCount FROM render_items WHERE task_id = ?`).get(taskId) as { renderCount: number; approvedCount: number; reviewCount: number; failedCount: number }
   }
 
   setApproved(versionId: string, finalOutputPath: string): void {
@@ -480,9 +594,11 @@ export class WorkbenchDatabase {
     const statuses = rows.map((row) => row.status)
     const status: TaskStatus = statuses.some((value) => value === 'processing' || value === 'queued')
       ? 'processing'
-      : statuses.some((value) => value === 'failed')
-        ? 'failed'
-        : 'completed'
+      : statuses.some((value) => value === 'needs_review')
+        ? 'needs_review'
+        : statuses.some((value) => value === 'failed')
+          ? 'failed'
+          : 'completed'
     this.setTaskStatus(taskId, status)
   }
 
