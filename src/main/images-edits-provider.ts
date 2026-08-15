@@ -202,7 +202,7 @@ async function buildRequest(settings: ActiveImageProviderSettings, request: Mate
   const isScene = request.sourceImageRole === 'scene'
   const roleInstruction = isScene ? SCENE_MATERIAL_PROMPT : '当前第一张输入图是需要编辑的标准产品图（立面图或细节图），只修改该产品指定表面的材质。'
   const inputOrder = isScene
-    ? '输入图片顺序：第 1 张是需要编辑的场景图，第 2 张是目标膜色参考图，第 3 张及以后是产品外观参考图（用于在场景中定位同一个目标产品）。'
+    ? '输入图片顺序：第 1 张是需要编辑的场景图，第 2 张是目标膜色参考图，第 3 张是产品外观参考图（用于在场景中定位同一个目标产品）。'
     : '输入图片顺序：第 1 张是需要编辑的产品图，第 2 张是目标膜色参考图。'
   const prompt = [
     '这是图像编辑任务，不是文生图任务。',

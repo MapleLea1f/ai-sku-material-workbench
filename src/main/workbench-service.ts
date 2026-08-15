@@ -770,7 +770,7 @@ export class WorkbenchService {
         renderCorrelationId: input.item.id,
         sourceImagePath: input.source.storedPath,
         materialReferencePaths: input.materials.map((asset) => asset.storedPath),
-        productReferencePaths: input.sourceImageRole === 'scene' ? input.productReferences.map((asset) => asset.storedPath) : [],
+        productReferencePaths: input.sourceImageRole === 'scene' ? input.productReferences.slice(0, 1).map((asset) => asset.storedPath) : [],
         prompt: input.prompt,
         sourceImageRole: input.sourceImageRole,
         outputPath
